@@ -1,0 +1,122 @@
+import asyncio
+from collections import Counter
+from contextlib import closing
+
+import httpx
+import pytest
+
+from bot import (
+    PAGE_SIZE, Catalogs, Monitor, OpenDota, Telegram, match_type, notifications,
+    open_database,
+)
+
+
+def player(account, slot, party, gpm=600):
+    return {
+        "account_id": account, "player_slot": slot, "party_id": party,
+        "hero_id": 1, "gold_per_min": gpm, "item_0": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("game_mode", "lobby_type", "label"),
+    [(23, 0, "Турбо"), (22, 7, "Рейтинг"), (22, 0, "Без рейтинга"),
+     (19, 0, "Ивент"), (22, 12, "Ивент")],
+)
+def test_match_type(game_mode, lobby_type, label):
+    assert match_type({"game_mode": game_mode, "lobby_type": lobby_type}) == label
+
+
+def test_separate_parties_and_opposing_teams():
+    match = {
+        "match_id": 10, "radiant_win": False,
+        "players": [
+            player(1, 0, None), player(2, 1, None),
+            player(3, 2, 9), player(4, 128, 9),
+        ],
+    }
+    names = {1: "A", 2: "B", 3: "C", 4: "D"}
+    messages = dict(notifications(match, names, set(names), Catalogs({}, {}, {})))
+    assert set(messages) == {"1", "2", "3", "4"}
+    assert "Состав пати неизвестен" in messages["1"]
+    assert messages["3"].startswith("C — поражение")
+    assert messages["4"].startswith("D — победа")
+
+
+def test_pagination_fetches_every_new_match():
+    ids = list(range(2 * PAGE_SIZE + 10, 0, -1))
+    offsets = []
+
+    def respond(request):
+        params = request.url.params
+        assert params["significant"] == "0"
+        assert params["sort"] == "match_id"
+        offset, limit = int(params["offset"]), int(params["limit"])
+        offsets.append(offset)
+        return httpx.Response(200, json=[
+            {"match_id": match_id} for match_id in ids[offset:offset + limit]
+        ])
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            assert await OpenDota(client).history(1, 3) == ids[:-3]
+
+    asyncio.run(scenario())
+    assert offsets == [0, PAGE_SIZE, 2 * PAGE_SIZE]
+
+
+def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
+    match_ids = [10]
+    fetches = Counter()
+    telegram_calls = []
+    catalogs = {
+        "heroes": {"1": {"localized_name": "Anti-Mage"}},
+        "item_ids": {"1": "blink"},
+        "items": {"blink": {"dname": "Blink Dagger"}},
+    }
+
+    def respond(request):
+        path = request.url.path
+        if path.endswith("/sendMessage"):
+            telegram_calls.append(request.content)
+            if len(telegram_calls) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"ok": True})
+        if path.endswith("/matches"):
+            return httpx.Response(200, json=[
+                {"match_id": i} for i in match_ids[:int(request.url.params["limit"])]
+            ])
+        if "/constants/" in path:
+            return httpx.Response(200, json=catalogs[path.rsplit("/", 1)[1]])
+        assert path == "/api/matches/11"
+        fetches[path] += 1
+        return httpx.Response(200, json={
+            "match_id": 11, "radiant_win": True, "game_mode": 23, "lobby_type": 0,
+            "players": [player(1, 0, 7), player(2, 1, 7, 450), player(3, 2, 7)],
+        })
+
+    async def scenario():
+        players = {1: "Данек", 2: "Саша"}
+        database = tmp_path / "bot.sqlite3"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            dota, telegram = OpenDota(client), Telegram(client, "fake", -123)
+            with closing(open_database(database)) as db:
+                monitor = Monitor(db, dota, telegram, players)
+                await monitor.cycle()
+                assert not telegram_calls
+                match_ids.insert(0, 11)
+                await monitor.cycle()
+                assert db.execute("SELECT sent FROM outbox").fetchall() == [(0,)]
+            with closing(open_database(database)) as db:
+                monitor = Monitor(db, dota, telegram, players)
+                await monitor.cycle()
+                await monitor.cycle()
+                assert db.execute("SELECT sent FROM outbox").fetchall() == [(1,)]
+
+    asyncio.run(scenario())
+    assert fetches == {"/api/matches/11": 1}
+    assert len(telegram_calls) == 2
+    assert telegram_calls[0] == telegram_calls[1]
+    message = telegram_calls[1].decode()
+    for part in ("Данек, Саша — победа", "Пати: 3 чел.", "Турбо", "600 GPM", "450 GPM", "Blink Dagger"):
+        assert part in message

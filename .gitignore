@@ -1,1 +1,6 @@
-./src/app.env
+/src/app.env
+/.venv/
+/config.toml
+/data/
+__pycache__/
+.pytest_cache/

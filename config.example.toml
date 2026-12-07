@@ -1,0 +1,11 @@
+poll_seconds = 240
+database = "data/bot.sqlite3"
+
+[[players]]
+account_id = 412196175
+name = "Данек"
+
+# Добавьте такой блок для каждого отслеживаемого игрока.
+# [[players]]
+# account_id = 123456789
+# name = "Саша"
