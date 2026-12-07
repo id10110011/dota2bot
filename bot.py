@@ -28,7 +28,9 @@ ITEM_SLOTS = (
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -78,8 +80,18 @@ async def json_request(client, service, method, url, **kwargs):
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as exc:
-        # Telegram URLs contain the token. Never log the exception or URL.
-        raise ApiError(f"{service}: HTTP {exc.response.status_code}") from None
+        status = exc.response.status_code
+        detail = ""
+        if service == "Telegram":
+            try:
+                payload = exc.response.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and isinstance(payload.get("description"), str):
+                token = url.split("/bot", 1)[1].split("/", 1)[0]
+                description = payload["description"].replace(token, "[скрыто]")
+                detail = ": " + " ".join(description.split())[:200]
+        raise ApiError(f"{service}: HTTP {status}{detail}", status) from None
     except (httpx.RequestError, httpx.InvalidURL, ValueError) as exc:
         raise ApiError(f"{service}: {type(exc).__name__}") from None
 
@@ -138,17 +150,25 @@ class Telegram:
         self.chat_id = chat_id
 
     async def send(self, message, photo=None):
-        if photo is None:
-            response = await json_request(
-                self.client, "Telegram", "POST", self.url + "/sendMessage",
-                json={"chat_id": self.chat_id, "text": message},
-            )
-        else:
-            response = await json_request(
-                self.client, "Telegram", "POST", self.url + "/sendPhoto",
-                data={"chat_id": str(self.chat_id), "caption": message[:500]},
-                files={"photo": ("match.png", photo, "image/png")},
-            )
+        if photo is not None:
+            try:
+                await self.request(
+                    "sendPhoto",
+                    data={"chat_id": str(self.chat_id), "caption": message[:500]},
+                    files={"photo": ("match.png", photo, "image/png")},
+                )
+                return "карточка"
+            except ApiError as exc:
+                if exc.status not in (400, 413):
+                    raise
+                LOG.warning("Telegram отклонил карточку, пробую отправить текст: %s", exc)
+        await self.request("sendMessage", json={"chat_id": self.chat_id, "text": message})
+        return "текст"
+
+    async def request(self, method, **kwargs):
+        response = await json_request(
+            self.client, "Telegram", "POST", f"{self.url}/{method}", **kwargs
+        )
         if not isinstance(response, dict) or response.get("ok") is not True:
             raise ApiError("Telegram отклонил сообщение")
 
@@ -325,7 +345,7 @@ class Monitor:
                 (account, max(found, default=0)),
             )
 
-    async def prepare(self, match_id):
+    async def prepare(self, match_id, *, replay=False):
         match = await self.dota.get(f"matches/{match_id}")
         if not isinstance(match, dict) or match.get("match_id") != match_id:
             raise ApiError("OpenDota: неожиданный идентификатор матча")
@@ -336,16 +356,24 @@ class Monitor:
         }
         messages = []
         for key, body, won, subtitle, players in notifications(
-            match, self.players, sources, self.catalogs
+            match, self.players, set() if replay else sources, self.catalogs
         ):
             photo = await render_card(self.dota.client, won, subtitle, players)
             messages.append((match_id, key, body, photo))
+        if not messages and replay:
+            raise ApiError("В матче нет игроков из текущего конфига")
         with self.db:
+            if replay:
+                self.db.execute("DELETE FROM outbox WHERE match_id = ?", (match_id,))
             self.db.executemany(
                 "INSERT OR IGNORE INTO outbox (match_id, group_key, body, photo) VALUES (?, ?, ?, ?)",
                 messages,
             )
-            self.db.execute("UPDATE matches SET processed = 1 WHERE match_id = ?", (match_id,))
+            self.db.execute(
+                """INSERT INTO matches (match_id, processed) VALUES (?, 1)
+                   ON CONFLICT(match_id) DO UPDATE SET processed = 1""",
+                (match_id,),
+            )
 
     async def cycle(self):
         for account in self.players:
@@ -369,29 +397,50 @@ class Monitor:
                 except ApiError as exc:
                     LOG.warning("Матч %s: %s", match_id, exc)
 
-        outbox = self.db.execute(
-            "SELECT match_id, group_key, body, photo FROM outbox WHERE sent = 0 ORDER BY match_id, group_key"
-        ).fetchall()
+        await self.deliver()
+
+    async def replay(self, match_id):
+        self.catalogs = await self.dota.catalogs()
+        await self.prepare(match_id, replay=True)
+        if not await self.deliver(match_id):
+            raise ApiError("Отправка не завершена. Сообщение осталось в очереди")
+
+    async def deliver(self, only_match=None):
+        query = "SELECT match_id, group_key, body, photo FROM outbox WHERE sent = 0"
+        params = ()
+        if only_match is not None:
+            query += " AND match_id = ?"
+            params = (only_match,)
+        outbox = self.db.execute(query + " ORDER BY match_id, group_key", params).fetchall()
+        delivered = True
         for match_id, key, body, photo in outbox:
             try:
-                await self.telegram.send(body, photo)
+                kind = await self.telegram.send(body, photo)
             except ApiError as exc:
                 LOG.warning("Отправка матча %s: %s", match_id, exc)
+                delivered = False
+                if exc.status == 400:
+                    continue
                 break
             with self.db:
                 self.db.execute(
                     "UPDATE outbox SET sent = 1, photo = NULL WHERE match_id = ? AND group_key = ?",
                     (match_id, key),
                 )
+            LOG.info("Матч %s отправлен (%s)", match_id, kind)
+        return delivered
 
 
-async def run(settings):
+async def run(settings, resend_match=None):
     with closing(open_database(settings.database)) as db:
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
             monitor = Monitor(
                 db, OpenDota(client), Telegram(client, settings.token, settings.chat_id),
                 settings.players,
             )
+            if resend_match is not None:
+                await monitor.replay(resend_match)
+                return
             LOG.info("Опрос %s аккаунтов каждые %s сек.", len(settings.players), settings.interval)
             loop = asyncio.get_running_loop()
             while True:
@@ -403,7 +452,10 @@ async def run(settings):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config.toml"))
+    parser.add_argument("--resend-match", type=int, help="Собрать и отправить карточку матча по ID")
     args = parser.parse_args()
+    if args.resend_match is not None and not 0 < args.resend_match < 2**63:
+        parser.error("--resend-match должен содержать положительный ID матча")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
@@ -411,7 +463,9 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.exit(2, f"Ошибка конфигурации: {exc}\n")
     try:
-        asyncio.run(run(settings))
+        asyncio.run(run(settings, args.resend_match))
+    except ApiError as exc:
+        parser.exit(1, f"{exc}\n")
     except KeyboardInterrupt:
         pass
 

@@ -127,13 +127,24 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
                 await monitor.cycle()
                 await monitor.cycle()
                 assert db.execute("SELECT sent FROM outbox").fetchall() == [(1,)]
+                with db:
+                    db.execute("UPDATE checkpoints SET match_id = 10")
+                await monitor.cycle()
+                assert len(telegram_calls) == 2
+
+                await monitor.replay(11)
+                assert len(telegram_calls) == 3
+                assert db.execute("SELECT sent FROM outbox").fetchall() == [(1,)]
+                assert db.execute(
+                    "SELECT DISTINCT match_id FROM checkpoints"
+                ).fetchall() == [(11,)]
 
     asyncio.run(scenario())
     assert fetches == {
-        "/api/matches/11": 1, "/apps/dota2/images/hero.png": 1,
-        "/apps/dota2/images/blink.png": 1,
+        "/api/matches/11": 2, "/apps/dota2/images/hero.png": 2,
+        "/apps/dota2/images/blink.png": 2,
     }
-    assert len(telegram_calls) == 2
+    assert len(telegram_calls) == 3
     for call in telegram_calls:
         assert b'filename="match.png"' in call
         assert b"\x89PNG\r\n\x1a\n" in call
@@ -171,3 +182,27 @@ def test_existing_text_outbox_is_preserved(tmp_path):
         assert db.execute("SELECT body, sent, photo FROM outbox").fetchone() == (
             "old notification", 0, None,
         )
+
+
+
+def test_photo_rejection_logs_redacted_reason_and_sends_text(caplog):
+    methods = []
+    token = "123:secret-token"
+
+    def respond(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        if method == "sendPhoto":
+            return httpx.Response(400, json={
+                "ok": False, "description": f"Bad Request: invalid photo {token}",
+            })
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            assert await Telegram(client, token, -123).send("Match", b"PNG") == "текст"
+
+    asyncio.run(scenario())
+    assert methods == ["sendPhoto", "sendMessage"]
+    assert "invalid photo" in caplog.text
+    assert token not in caplog.text
