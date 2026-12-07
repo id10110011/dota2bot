@@ -30,25 +30,24 @@ Copy-Item config.example.toml config.toml
 
 В `config.toml` укажите имя и числовой 32-битный Steam Account ID каждого игрока в отдельном блоке `[[players]]`. Получите токен у @BotFather. Для личного чата нажмите **Start** у бота. Для группы добавьте бота и разрешите ему отправлять сообщения. Подготовьте числовой ID выбранного чата.
 
-Введите токен и ID чата в том же терминале, где будете запускать бота.
+Создайте файл `.env` рядом с `config.toml` и впишите свои значения.
 
-**Linux и macOS (Bash или Zsh)**
+```dotenv
+BOT_TOKEN=ваш_токен_от_BotFather
+CHAT_ID=-1001234567890
+```
+
+Бот автоматически загружает `.env`. Если значения заданы и в окружении, и в файле, приоритет у непустых переменных окружения.
+
+**Linux и macOS**
 
 ```bash
-printf 'BOT_TOKEN: '
-read -rs BOT_TOKEN
-printf '\nCHAT_ID: '
-read -r CHAT_ID
-export BOT_TOKEN CHAT_ID
 .venv/bin/python bot.py
 ```
 
 **Windows PowerShell**
 
 ```powershell
-$token = Read-Host "BOT_TOKEN" -AsSecureString
-$env:BOT_TOKEN = [System.Net.NetworkCredential]::new("", $token).Password
-$env:CHAT_ID = Read-Host "CHAT_ID"
 .\.venv\Scripts\python.exe bot.py
 ```
 

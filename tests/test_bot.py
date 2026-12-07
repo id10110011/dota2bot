@@ -120,3 +120,19 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
     message = telegram_calls[1].decode()
     for part in ("Данек, Саша — победа", "Пати: 3 чел.", "Турбо", "600 GPM", "450 GPM", "Blink Dagger"):
         assert part in message
+
+
+def test_settings_read_windows_dotenv_and_respect_environment(tmp_path, monkeypatch):
+    from bot import Settings
+
+    config = tmp_path / "config.toml"
+    config.write_text('[[players]]\naccount_id = 1\nname = "Player"\n', encoding="utf-8")
+    (tmp_path / ".env").write_bytes(
+        '\ufeffBOT_TOKEN="123:local-token"\r\nCHAT_ID=-123\r\n'.encode("utf-8")
+    )
+    monkeypatch.delenv("BOT_TOKEN", raising=False)
+    monkeypatch.delenv("CHAT_ID", raising=False)
+    settings = Settings.load(config)
+    assert (settings.token, settings.chat_id) == ("123:local-token", -123)
+    monkeypatch.setenv("BOT_TOKEN", "456:env-token")
+    assert Settings.load(config).token == "456:env-token"

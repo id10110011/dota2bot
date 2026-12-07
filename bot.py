@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+from dotenv import dotenv_values
 
 LOG = logging.getLogger(__name__)
 OPENDOTA = "https://api.opendota.com/api"
@@ -55,13 +56,16 @@ class Settings:
         if type(interval) is not int or not 180 <= interval <= 300:
             raise ValueError("poll_seconds должен быть от 180 до 300")
 
-        token = os.environ.get("BOT_TOKEN", "").strip()
-        chat = os.environ.get("CHAT_ID", "").strip()
+        local_env = dotenv_values(
+            path.with_name(".env"), encoding="utf-8-sig", interpolate=False
+        )
+        token = (os.environ.get("BOT_TOKEN") or local_env.get("BOT_TOKEN") or "").strip()
+        chat = (os.environ.get("CHAT_ID") or local_env.get("CHAT_ID") or "").strip()
         # Cloud secret proxies may supply a URL-safe placeholder.
         if not re.fullmatch(r"[A-Za-z0-9_:.~%-]+", token):
-            raise ValueError("Задайте BOT_TOKEN в окружении")
+            raise ValueError("Задайте BOT_TOKEN в .env или переменных окружения")
         if not re.fullmatch(r"-?[0-9]+", chat) or not int(chat):
-            raise ValueError("Задайте числовой CHAT_ID в окружении")
+            raise ValueError("Задайте числовой CHAT_ID в .env или переменных окружения")
         database = path.parent / config.get("database", "data/bot.sqlite3")
         return cls(players, int(chat), token, database, interval)
 
