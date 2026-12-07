@@ -6,18 +6,53 @@ Python-бот проверяет публичную историю матчей 
 
 Нужны Python 3.12+, доступ к `api.opendota.com` и `api.telegram.org`, токен Telegram-бота и чат, в котором бот может отправлять сообщения. В Dota 2 у отслеживаемых аккаунтов должен быть включён экспорт общедоступных данных о матчах.
 
+Клонируйте репозиторий и скопируйте шаблон настроек.
+
+**Linux и macOS**
+
 ```bash
+git clone https://github.com/id10110011/dota2bot.git
+cd dota2bot
 python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
 cp config.example.toml config.toml
 ```
 
-Укажите имена и числовые 32-битные Steam Account ID в `config.toml`. Добавьте блок `[[players]]` для каждого аккаунта. Установите `BOT_TOKEN` и `CHAT_ID` через окружение или настройки секретов хостинга. Запустите бота из корня проекта.
+**Windows PowerShell**
+
+```powershell
+git clone https://github.com/id10110011/dota2bot.git
+cd dota2bot
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item config.example.toml config.toml
+```
+
+В `config.toml` укажите имя и числовой 32-битный Steam Account ID каждого игрока в отдельном блоке `[[players]]`. Получите токен у @BotFather. Для личного чата нажмите **Start** у бота. Для группы добавьте бота и разрешите ему отправлять сообщения. Подготовьте числовой ID выбранного чата.
+
+Введите токен и ID чата в том же терминале, где будете запускать бота.
+
+**Linux и macOS (Bash или Zsh)**
 
 ```bash
-python bot.py
+printf 'BOT_TOKEN: '
+read -rs BOT_TOKEN
+printf '\nCHAT_ID: '
+read -r CHAT_ID
+export BOT_TOKEN CHAT_ID
+.venv/bin/python bot.py
 ```
+
+**Windows PowerShell**
+
+```powershell
+$token = Read-Host "BOT_TOKEN" -AsSecureString
+$env:BOT_TOKEN = [System.Net.NetworkCredential]::new("", $token).Password
+$env:CHAT_ID = Read-Host "CHAT_ID"
+.\.venv\Scripts\python.exe bot.py
+```
+
+Оставьте терминал открытым для мониторинга. Для остановки нажмите **Ctrl+C**.
 
 Параметр `--config` позволяет выбрать другой TOML-файл. Запускайте один экземпляр бота на базу и храните её на постоянном диске. По умолчанию путь к базе — `data/bot.sqlite3` относительно конфига.
 
@@ -28,16 +63,6 @@ SQLite хранит позиции опроса и очередь сообщен
 ## Тесты
 
 ```bash
-python -m pip install pytest
-python -m pytest -q
+.venv/bin/python -m pip install pytest
+.venv/bin/python -m pytest -q
 ```
-
-## Пробный запуск через GitHub Actions
-
-В настройках репозитория откройте **Secrets and variables → Actions**.
-
-1. В **Secrets** добавьте `BOT_TOKEN` и `CHAT_ID` тестового чата.
-2. В **Variables** создайте `BOT_CONFIG_TOML`. Вставьте конфигурацию по образцу `config.example.toml` и укажите нужные аккаунты. Используйте относительный путь к базе из шаблона.
-3. Откройте **Actions → Run Dota 2 bot → Run workflow** и выберите ветку с кодом.
-
-Ручной запуск длится 30 минут. SQLite хранится на временном runner, поэтому каждый запуск начинает с запоминания последних матчей. Чтобы проверить уведомление, сыграйте новый матч после первого опроса. Для круглосуточной работы используйте постоянный хост и диск по инструкции выше.
