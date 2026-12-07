@@ -15,6 +15,8 @@ from pathlib import Path
 import httpx
 from dotenv import dotenv_values
 
+from cards import PlayerCard, render_card
+
 LOG = logging.getLogger(__name__)
 OPENDOTA = "https://api.opendota.com/api"
 PAGE_SIZE = 50
@@ -132,14 +134,21 @@ class OpenDota:
 class Telegram:
     def __init__(self, client, token, chat_id):
         self.client = client
-        self.url = f"https://api.telegram.org/bot{token}/sendMessage"
+        self.url = f"https://api.telegram.org/bot{token}"
         self.chat_id = chat_id
 
-    async def send(self, message):
-        response = await json_request(
-            self.client, "Telegram", "POST", self.url,
-            json={"chat_id": self.chat_id, "text": message},
-        )
+    async def send(self, message, photo=None):
+        if photo is None:
+            response = await json_request(
+                self.client, "Telegram", "POST", self.url + "/sendMessage",
+                json={"chat_id": self.chat_id, "text": message},
+            )
+        else:
+            response = await json_request(
+                self.client, "Telegram", "POST", self.url + "/sendPhoto",
+                data={"chat_id": str(self.chat_id), "caption": message[:500]},
+                files={"photo": ("match.png", photo, "image/png")},
+            )
         if not isinstance(response, dict) or response.get("ok") is not True:
             raise ApiError("Telegram отклонил сообщение")
 
@@ -153,9 +162,15 @@ class Catalogs:
     def hero_name(self, hero_id):
         return self.heroes.get(str(hero_id), {}).get("localized_name") or f"Герой #{hero_id}"
 
+    def item_info(self, item_id):
+        return self.items.get(self.item_ids.get(str(item_id), ""), {})
+
+    def hero_art(self, hero_id):
+        return self.heroes.get(str(hero_id), {}).get("img")
+
     def item_name(self, item_id):
         key = self.item_ids.get(str(item_id), "")
-        return self.items.get(key, {}).get("dname") or key.replace("_", " ") or f"#{item_id}"
+        return self.item_info(item_id).get("dname") or key.replace("_", " ") or f"#{item_id}"
 
 
 def match_type(match):
@@ -220,6 +235,7 @@ def notifications(match, tracked, sources, catalogs):
             f"{names} — {'победа' if won else 'поражение'}",
             f"{match_type(match)} · {party_label} · Матч #{match['match_id']}",
         ]
+        cards = []
         for player in group:
             items = [
                 catalogs.item_name(player[slot]) for slot in ITEM_SLOTS if player.get(slot)
@@ -228,10 +244,20 @@ def notifications(match, tracked, sources, catalogs):
             stats = f"{gpm} GPM" if gpm is not None else "GPM неизвестен"
             name = tracked[player["account_id"]]
             hero = catalogs.hero_name(player.get("hero_id"))
+            kda = " / ".join(
+                str(player[field]) if player.get(field) is not None else "–"
+                for field in ("kills", "deaths", "assists")
+            )
+            cards.append(PlayerCard(
+                name, hero, catalogs.hero_art(player.get("hero_id")), stats,
+                f"K / D / A   {kda}",
+                tuple(catalogs.item_info(player.get(slot)).get("img") for slot in ITEM_SLOTS),
+            ))
             item_list = ", ".join(items) or "нет данных"
             lines.append(f"{name} — {hero} · {stats}\nПредметы: {item_list}")
         key = ",".join(str(p["account_id"]) for p in group)
-        yield key, "\n\n".join(lines)
+        body = "\n\n".join(lines)
+        yield key, body, won, lines[1], cards
 
 
 def open_database(path):
@@ -256,10 +282,13 @@ def open_database(path):
             match_id INTEGER NOT NULL,
             group_key TEXT NOT NULL,
             body TEXT NOT NULL,
+            photo BLOB,
             sent INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (match_id, group_key)
         );
     """)
+    if not any(column[1] == "photo" for column in db.execute("PRAGMA table_info(outbox)")):
+        db.execute("ALTER TABLE outbox ADD COLUMN photo BLOB")
     return db
 
 
@@ -305,11 +334,16 @@ class Monitor:
                 "SELECT account_id FROM discoveries WHERE match_id = ?", (match_id,)
             )
         }
-        messages = list(notifications(match, self.players, sources, self.catalogs))
+        messages = []
+        for key, body, won, subtitle, players in notifications(
+            match, self.players, sources, self.catalogs
+        ):
+            photo = await render_card(self.dota.client, won, subtitle, players)
+            messages.append((match_id, key, body, photo))
         with self.db:
             self.db.executemany(
-                "INSERT OR IGNORE INTO outbox (match_id, group_key, body) VALUES (?, ?, ?)",
-                ((match_id, key, body) for key, body in messages),
+                "INSERT OR IGNORE INTO outbox (match_id, group_key, body, photo) VALUES (?, ?, ?, ?)",
+                messages,
             )
             self.db.execute("UPDATE matches SET processed = 1 WHERE match_id = ?", (match_id,))
 
@@ -336,17 +370,17 @@ class Monitor:
                     LOG.warning("Матч %s: %s", match_id, exc)
 
         outbox = self.db.execute(
-            "SELECT match_id, group_key, body FROM outbox WHERE sent = 0 ORDER BY match_id, group_key"
+            "SELECT match_id, group_key, body, photo FROM outbox WHERE sent = 0 ORDER BY match_id, group_key"
         ).fetchall()
-        for match_id, key, body in outbox:
+        for match_id, key, body, photo in outbox:
             try:
-                await self.telegram.send(body)
+                await self.telegram.send(body, photo)
             except ApiError as exc:
                 LOG.warning("Отправка матча %s: %s", match_id, exc)
                 break
             with self.db:
                 self.db.execute(
-                    "UPDATE outbox SET sent = 1 WHERE match_id = ? AND group_key = ?",
+                    "UPDATE outbox SET sent = 1, photo = NULL WHERE match_id = ? AND group_key = ?",
                     (match_id, key),
                 )
 

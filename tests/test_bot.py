@@ -1,9 +1,12 @@
 import asyncio
+import io
+import sqlite3
 from collections import Counter
 from contextlib import closing
 
 import httpx
 import pytest
+from PIL import Image
 
 from bot import (
     PAGE_SIZE, Catalogs, Monitor, OpenDota, Telegram, match_type, notifications,
@@ -36,7 +39,9 @@ def test_separate_parties_and_opposing_teams():
         ],
     }
     names = {1: "A", 2: "B", 3: "C", 4: "D"}
-    messages = dict(notifications(match, names, set(names), Catalogs({}, {}, {})))
+    messages = {
+        key: body for key, body, *_ in notifications(match, names, set(names), Catalogs({}, {}, {}))
+    }
     assert set(messages) == {"1", "2", "3", "4"}
     assert "Состав пати неизвестен" in messages["1"]
     assert messages["3"].startswith("C — поражение")
@@ -69,15 +74,20 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
     match_ids = [10]
     fetches = Counter()
     telegram_calls = []
+    photo = io.BytesIO()
+    Image.new("RGB", (240, 120), "#135cb5").save(photo, "PNG")
     catalogs = {
-        "heroes": {"1": {"localized_name": "Anti-Mage"}},
+        "heroes": {"1": {"localized_name": "Anti-Mage", "img": "/apps/dota2/images/hero.png"}},
         "item_ids": {"1": "blink"},
-        "items": {"blink": {"dname": "Blink Dagger"}},
+        "items": {"blink": {"dname": "Blink Dagger", "img": "/apps/dota2/images/blink.png"}},
     }
 
     def respond(request):
         path = request.url.path
-        if path.endswith("/sendMessage"):
+        if path.startswith("/apps/dota2/images/"):
+            fetches[path] += 1
+            return httpx.Response(200, content=photo.getvalue())
+        if path.endswith("/sendPhoto"):
             telegram_calls.append(request.content)
             if len(telegram_calls) == 1:
                 return httpx.Response(503)
@@ -106,7 +116,12 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
                 assert not telegram_calls
                 match_ids.insert(0, 11)
                 await monitor.cycle()
-                assert db.execute("SELECT sent FROM outbox").fetchall() == [(0,)]
+                sent, card = db.execute("SELECT sent, photo FROM outbox").fetchone()
+                assert sent == 0
+                with Image.open(io.BytesIO(card)) as rendered:
+                    assert rendered.height > rendered.width / 2
+                    assert rendered.getpixel((550, 170)) == (19, 92, 181)
+                    assert rendered.getpixel((510, 305)) == (19, 92, 181)
             with closing(open_database(database)) as db:
                 monitor = Monitor(db, dota, telegram, players)
                 await monitor.cycle()
@@ -114,10 +129,15 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
                 assert db.execute("SELECT sent FROM outbox").fetchall() == [(1,)]
 
     asyncio.run(scenario())
-    assert fetches == {"/api/matches/11": 1}
+    assert fetches == {
+        "/api/matches/11": 1, "/apps/dota2/images/hero.png": 1,
+        "/apps/dota2/images/blink.png": 1,
+    }
     assert len(telegram_calls) == 2
-    assert telegram_calls[0] == telegram_calls[1]
-    message = telegram_calls[1].decode()
+    for call in telegram_calls:
+        assert b'filename="match.png"' in call
+        assert b"\x89PNG\r\n\x1a\n" in call
+    message = telegram_calls[1].decode(errors="replace")
     for part in ("Данек, Саша — победа", "Пати: 3 чел.", "Турбо", "600 GPM", "450 GPM", "Blink Dagger"):
         assert part in message
 
@@ -136,3 +156,18 @@ def test_settings_read_windows_dotenv_and_respect_environment(tmp_path, monkeypa
     assert (settings.token, settings.chat_id) == ("123:local-token", -123)
     monkeypatch.setenv("BOT_TOKEN", "456:env-token")
     assert Settings.load(config).token == "456:env-token"
+
+
+
+def test_existing_text_outbox_is_preserved(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE outbox (
+            match_id INTEGER, group_key TEXT, body TEXT, sent INTEGER,
+            PRIMARY KEY (match_id, group_key)
+        )""")
+        db.execute("INSERT INTO outbox VALUES (123, '1', 'old notification', 0)")
+    with closing(open_database(path)) as db:
+        assert db.execute("SELECT body, sent, photo FROM outbox").fetchone() == (
+            "old notification", 0, None,
+        )
