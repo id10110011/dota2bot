@@ -40,7 +40,7 @@ def test_separate_parties_and_opposing_teams():
     }
     names = {1: "A", 2: "B", 3: "C", 4: "D"}
     messages = {
-        key: body for key, body, *_ in notifications(match, names, set(names), Catalogs({}, {}, {}))
+        key: body for key, body, *_ in notifications(match, names, Catalogs({}, {}, {}))
     }
     assert set(messages) == {"1", "2", "3", "4"}
     assert "Состав пати неизвестен" in messages["1"]
@@ -114,6 +114,14 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
                 monitor = Monitor(db, dota, telegram, players)
                 await monitor.cycle()
                 assert not telegram_calls
+                # A database written by the previous version can contain
+                # a discovery for a player whose ID is missing in match details.
+                with db:
+                    db.execute("""CREATE TABLE discoveries (
+                        match_id INTEGER, account_id INTEGER,
+                        PRIMARY KEY (match_id, account_id)
+                    )""")
+                    db.execute("INSERT INTO discoveries VALUES (11, 99)")
                 match_ids.insert(0, 11)
                 await monitor.cycle()
                 sent, card = db.execute("SELECT sent, photo FROM outbox").fetchone()

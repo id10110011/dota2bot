@@ -212,13 +212,12 @@ def party_key(player):
     return None
 
 
-def notifications(match, tracked, sources, catalogs):
+def notifications(match, tracked, catalogs):
     players = match.get("players")
     if (
         not isinstance(players, list)
         or any(not isinstance(player, dict) for player in players)
         or type(match.get("radiant_win")) is not bool
-        or not sources.issubset({player.get("account_id") for player in players})
     ):
         raise ApiError("OpenDota: детали матча ещё неполные")
 
@@ -293,11 +292,6 @@ def open_database(path):
             match_id INTEGER PRIMARY KEY,
             processed INTEGER NOT NULL DEFAULT 0
         );
-        CREATE TABLE IF NOT EXISTS discoveries (
-            match_id INTEGER NOT NULL,
-            account_id INTEGER NOT NULL,
-            PRIMARY KEY (match_id, account_id)
-        );
         CREATE TABLE IF NOT EXISTS outbox (
             match_id INTEGER NOT NULL,
             group_key TEXT NOT NULL,
@@ -335,33 +329,28 @@ class Monitor:
                     "INSERT OR IGNORE INTO matches (match_id) VALUES (?)",
                     ((match_id,) for match_id in found),
                 )
-                self.db.executemany(
-                    "INSERT OR IGNORE INTO discoveries VALUES (?, ?)",
-                    ((match_id, account) for match_id in found),
-                )
             self.db.execute(
                 """INSERT INTO checkpoints VALUES (?, ?)
                    ON CONFLICT(account_id) DO UPDATE SET match_id = excluded.match_id""",
                 (account, max(found, default=0)),
             )
+        if checkpoint is None:
+            LOG.info("Аккаунт %s: начальная отметка %s", account, max(found, default=0))
+        else:
+            LOG.info("Аккаунт %s: найдено новых матчей: %s", account, len(found))
 
     async def prepare(self, match_id, *, replay=False):
         match = await self.dota.get(f"matches/{match_id}")
         if not isinstance(match, dict) or match.get("match_id") != match_id:
             raise ApiError("OpenDota: неожиданный идентификатор матча")
-        sources = {
-            account for (account,) in self.db.execute(
-                "SELECT account_id FROM discoveries WHERE match_id = ?", (match_id,)
-            )
-        }
         messages = []
         for key, body, won, subtitle, players in notifications(
-            match, self.players, set() if replay else sources, self.catalogs
+            match, self.players, self.catalogs
         ):
             photo = await render_card(self.dota.client, won, subtitle, players)
             messages.append((match_id, key, body, photo))
-        if not messages and replay:
-            raise ApiError("В матче нет игроков из текущего конфига")
+        if not messages:
+            raise ApiError("В деталях OpenDota нет ни одного игрока из текущего конфига")
         with self.db:
             if replay:
                 self.db.execute("DELETE FROM outbox WHERE match_id = ?", (match_id,))
