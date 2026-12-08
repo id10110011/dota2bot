@@ -173,17 +173,20 @@ async def render_card(client, radiant_win, subtitle, players):
             draw.text((x0 + 42, top + 72), hero, font=face, fill="#a9b9de")
             draw.text((x0 + 42, top + 135), player.stats, font=font(32, True), fill=GPM_GOLD)
             draw.text((x0 + 42, top + 187), player.kda, font=font(23), fill="#f3f5ff")
+            marker_bottom = top + 250
+            medal_center = x0 + 430
             medal = rank_medal(player.season_rank)
             if medal is not None:
-                image.paste(medal, (x0 + 423 - medal.width // 2, top + 108 - medal.height // 2), medal)
+                image.paste(medal, (medal_center - medal.width // 2, marker_bottom - medal.height), medal)
             else:
-                draw_rank_badge(draw, x0 + 406, top + 90, player.season_rank)
+                draw_rank_badge(draw, medal_center - 17, marker_bottom - 36, player.season_rank)
             if player.party_number is not None:
                 party_color = party_colors[(player.party_number - 1) % len(party_colors)]
-                draw.ellipse((x0 + 413, top + 208, x0 + 455, top + 250), fill="#101426",
-                             outline=party_color, width=2)
-                draw.text((x0 + 434, top + 229), str(player.party_number), anchor="mm",
-                          font=font(22, True), fill=party_color)
+                badge_right = x0 + 820
+                draw.ellipse((badge_right - 42, marker_bottom - 42, badge_right, marker_bottom),
+                             fill="#101426", outline=party_color, width=2)
+                draw.text((badge_right - 21, marker_bottom - 21), str(player.party_number),
+                          anchor="mm", font=font(22, True), fill=party_color)
             tile(x0 + 488, top + 15, 332, 122, player.portrait, "Нет портрета")
             for slot, path in enumerate(player.slots):
                 if slot < 6:
