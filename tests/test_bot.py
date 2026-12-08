@@ -752,3 +752,75 @@ def test_outbox_retries_without_polling_stratz_and_respects_telegram_limit(tmp_p
     asyncio.run(scenario())
     assert len(attempts) == 3
     assert delays == [15, 25]
+
+
+def test_group_info_sends_one_photo_with_twenty_recent_matches(tmp_path, monkeypatch):
+    from bot import AdminMenu, render_history
+
+    requests = []
+    matches = [
+        {
+            "id": index, "duration": 2459, "game_mode": "TURBO", "start_time": 1760473860,
+            "average_rank": 53, "radiant_win": False,
+            "players": [{
+                "account_id": 7, "isRadiant": False, "kills": 6, "deaths": 2, "assists": 23,
+                "imp": 0, "position": "POSITION_2",
+                "hero": {"name": "npc_dota_hero_weaver", "displayName": "Weaver"},
+            }] if index != 21 else None,
+        }
+        for index in range(1, 23)
+    ]
+    picture = io.BytesIO()
+    Image.new("RGB", (110, 66), "#78dbc3").save(picture, "PNG")
+
+    async def inspect_render(client, name, rows):
+        assert name == "Данек"
+        assert len(rows) == 20
+        assert rows[0].won is True
+        assert rows[0].role == "Мидер"
+        assert rows[0].duration == "40:59"
+        assert rows[0].impact == 0
+        assert rows[1].won is None
+        photo = await render_history(client, name, rows)
+        with Image.open(io.BytesIO(photo)) as image:
+            assert image.height >= 20 * 68
+            assert image.getpixel((40, 155)) == (120, 219, 195)
+        return photo
+
+    monkeypatch.setattr("bot.render_history", inspect_render)
+
+    def transport(request):
+        requests.append(request.url.path)
+        if request.url.path == "/graphql":
+            payload = json.loads(request.content)
+            assert payload["variables"] == {"id": 7, "page": {"take": 20}}
+            assert "players(steamAccountId: $id)" in payload["query"]
+            return httpx.Response(200, json={"data": {"player": {"matches": matches}}})
+        if request.url.path.endswith("/heroes/weaver.png"):
+            return httpx.Response(200, content=picture.getvalue())
+        assert request.url.path.endswith("/sendPhoto")
+        assert b'name="chat_id"\r\n\r\n-100' in request.content
+        assert b'name="message_thread_id"\r\n\r\n25' in request.content
+        assert b"\x89PNG\r\n\x1a\n" in request.content
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            with closing(open_database(tmp_path / "info.sqlite3")) as db:
+                telegram = Telegram(client, "test", -100)
+                monitor = Monitor(db, Stratz(client, "test"), telegram, {7: "Данек"})
+                menu = AdminMenu(telegram, monitor, None, status_chat_id=-100)
+                message = {
+                    "text": "/info   дАНЕК", "chat": {"id": -999, "type": "supergroup"},
+                    "is_topic_message": True, "message_thread_id": 25,
+                }
+                await menu.handle({"message": message})
+                assert requests == []
+                message["chat"]["id"] = -100
+                await menu.handle({"message": message})
+                assert requests == [
+                    "/graphql", "/apps/dota2/images/dota_react/heroes/weaver.png", "/bottest/sendPhoto",
+                ]
+                assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
+
+    asyncio.run(scenario())

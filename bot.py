@@ -16,11 +16,12 @@ from pathlib import Path
 import httpx
 from dotenv import dotenv_values
 
-from cards import MatchHeader, PlayerCard, render_card
+from cards import HistoryRow, MatchHeader, PlayerCard, render_card, render_history
 
 LOG = logging.getLogger(__name__)
 STRATZ_URL = "https://api.stratz.com/graphql"
 PAGE_SIZE = 50
+INFO_MATCH_LIMIT = 20
 MIN_POLL_SECONDS = 180
 MAX_POLL_SECONDS = 600
 STEAM_SUMMARIES = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
@@ -179,6 +180,35 @@ class Stratz:
             if checkpoint is None or len(ids) < limit or len(newer) < len(ids):
                 return found
             pagination["before"] = ids[-1]
+
+    async def recent_matches(self, account_id):
+        data = await self.query(
+            """query RecentMatches($id: Long!, $page: PlayerMatchesRequestType!) {
+                 player(steamAccountId: $id) {
+                   matches(request: $page) {
+                     id start_time: startDateTime duration: durationSeconds
+                     game_mode: gameMode lobby_type: lobbyType radiant_win: didRadiantWin
+                     average_rank: averageRank
+                     players(steamAccountId: $id) {
+                       account_id: steamAccountId isRadiant isVictory kills deaths assists imp
+                       position role roleBasic lane hero { name shortName displayName }
+                     }
+                   }
+                 }
+               }""",
+            id=account_id, page={"take": INFO_MATCH_LIMIT},
+        )
+        player = data.get("player")
+        matches = player.get("matches") if isinstance(player, dict) else None
+        if not isinstance(matches, list):
+            raise ApiError("STRATZ: история матчей аккаунта недоступна")
+        matches_by_id = {
+            match["id"]: match for match in matches
+            if isinstance(match, dict) and type(match.get("id")) is int and match["id"] > 0
+        }
+        if matches and not matches_by_id:
+            raise ApiError("STRATZ: история матчей аккаунта недоступна")
+        return [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
 
     async def match(self, match_id):
         data = await self.query(
@@ -399,6 +429,41 @@ def player_role(player):
         }
         return core_lanes.get(player.get("lane"), "Кор")
     return {1: "Саппорт", 2: "Хард-саппорт"}.get(role, "Роль неизвестна")
+
+
+def history_row(match, account_id):
+    player = next(
+        (row for row in match.get("players") or []
+         if isinstance(row, dict) and row.get("account_id") == account_id),
+        {},
+    )
+    hero = player.get("hero") or {}
+    asset = (hero.get("name") or hero.get("shortName") or "").removeprefix("npc_dota_hero_")
+    portrait = (
+        f"/apps/dota2/images/dota_react/heroes/{asset}.png"
+        if re.fullmatch(r"[a-z0-9_]+", asset) else None
+    )
+    won = player.get("isVictory")
+    side, radiant_win = player.get("isRadiant"), match.get("radiant_win")
+    if type(won) is not bool:
+        won = side == radiant_win if type(side) is bool and type(radiant_win) is bool else None
+    kda = " / ".join(
+        str(player[field]) if type(player.get(field)) is int else "—"
+        for field in ("kills", "deaths", "assists")
+    )
+    duration = match.get("duration")
+    return HistoryRow(
+        hero=hero.get("displayName") or asset.replace("_", " ").title() or "Герой неизвестен",
+        portrait=portrait,
+        role=player_role(player) if player else "—",
+        won=won,
+        kda=kda,
+        impact=player.get("imp"),
+        mode=match_type(match),
+        rank=match.get("average_rank"),
+        duration=f"{duration // 60}:{duration % 60:02d}" if type(duration) is int and duration > 0 else "—",
+        start=match_start_label(match.get("start_time")),
+    )
 
 
 def notifications(match, tracked, catalogs, *, full_party=False):
@@ -850,11 +915,13 @@ class AdminMenu:
         sender = message.get("from", {})
         chat = message.get("chat", {})
         text = message.get("text", "").strip()
-        command, _, arguments = text.partition(" ")
+        parts = text.split(maxsplit=1)
+        command = parts[0] if parts else ""
+        arguments = parts[1] if len(parts) == 2 else ""
         command, _, recipient = command.partition("@")
         chat_id = chat.get("id")
-        group_status = (
-            command == "/status"
+        group_command = (
+            command in {"/status", "/info"}
             and chat.get("type") in {"group", "supergroup"}
             and chat_id == self.status_chat_id
         )
@@ -864,7 +931,7 @@ class AdminMenu:
             and chat_id == self.user_id
             and sender.get("id") == self.user_id
         )
-        if not (group_status or private_admin):
+        if not (group_command or private_admin):
             return
         if recipient:
             if self.bot_username is None:
@@ -872,9 +939,12 @@ class AdminMenu:
                 self.bot_username = bot["username"].casefold()
             if recipient.casefold() != self.bot_username:
                 return
-        if group_status:
+        if group_command:
             topic = message.get("message_thread_id") if message.get("is_topic_message") else None
-            await self.reply_status(chat_id=chat_id, message_thread_id=topic)
+            if command == "/info":
+                await self.reply_info(arguments, chat_id, topic)
+            else:
+                await self.reply_status(chat_id=chat_id, message_thread_id=topic)
             return
         if command in {"/admin", "/start"}:
             await self.reply(
@@ -962,6 +1032,43 @@ class AdminMenu:
                 self.monitor.db.execute("INSERT INTO admin_players VALUES (?, ?)", (account, name))
             self.monitor.players[account] = name
             await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос запомнит последний матч.")
+
+    async def reply_info(self, name, chat_id, topic):
+        options = {"chat_id": chat_id}
+        if topic is not None:
+            options["message_thread_id"] = topic
+        query = name.split()
+        if not query:
+            await self.reply("Укажите имя игрока, например /info Данек.", **options)
+            return
+        normalized = " ".join(query).casefold()
+        players = [
+            (account, label) for account, label in self.monitor.players.items()
+            if " ".join(label.split()).casefold() == normalized
+        ]
+        if not players:
+            await self.reply("Игрок с таким именем не отслеживается. Имена можно посмотреть через /status.",
+                             **options)
+            return
+        if len(players) > 1:
+            await self.reply("Отслеживается несколько игроков с таким именем. Попросите администратора "
+                             "задать им разные имена.", **options)
+            return
+        account, label = players[0]
+        try:
+            matches = await self.monitor.dota.recent_matches(account)
+            if matches:
+                rows = [history_row(match, account) for match in matches]
+                photo = await render_history(self.monitor.dota.client, label, rows)
+                await self.telegram.request(
+                    "sendPhoto", data=options, files={"photo": ("history.png", photo, "image/png")},
+                )
+                return
+        except ApiError as exc:
+            LOG.warning("История игрока %s: %s", account, exc)
+            await self.reply("Не удалось загрузить или отправить историю матчей. Попробуйте позже.", **options)
+            return
+        await self.reply("STRATZ пока не показывает матчи этого игрока.", **options)
 
     async def reply_status(self, *, chat_id=None, message_thread_id=None):
         options = {}

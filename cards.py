@@ -253,3 +253,88 @@ async def render_card(client, radiant_win, match_header, players):
     output = io.BytesIO()
     image.save(output, "PNG", optimize=True)
     return output.getvalue()
+
+
+@dataclass(frozen=True)
+class HistoryRow:
+    hero: str
+    portrait: str | None
+    role: str
+    won: bool | None
+    kda: str
+    impact: int | None
+    mode: str
+    rank: int | None
+    duration: str
+    start: str
+
+
+async def render_history(client, name, rows):
+    paths = sorted({row.portrait for row in rows if row.portrait})
+    portraits = dict(zip(paths, await asyncio.gather(*(artwork(client, path) for path in paths))))
+    width, header, row_height = 1024, 134, 68
+    image = Image.new("RGB", (width, header + row_height * len(rows) + 18), "#101523")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, width, 5), fill="#78dbc3")
+    title, face = fit(draw, name, 34, width - 48, True)
+    draw.text((24, 23), title, font=face, fill=STATS_WHITE)
+    wins = sum(row.won is True for row in rows)
+    losses = sum(row.won is False for row in rows)
+    summary = f"Последние матчи: {len(rows)}   ·   Победы: {wins}   ·   Поражения: {losses}"
+    draw.text((24, 70), summary, font=font(19), fill=STATS_MUTED)
+
+    for x, label in ((24, "Герой и роль"), (343, "Итог"), (454, "K/D/A"),
+                     (562, "IMP"), (663, "Режим"), (789, "Ранг¹"), (995, "Длительность / дата")):
+        draw.text((x, 115), label, anchor="rm" if x == 995 else "lm", font=font(15, True),
+                  fill=STATS_MUTED)
+    for index, row in enumerate(rows):
+        top = header + index * row_height
+        middle = top + row_height // 2
+        draw.rounded_rectangle((14, top, width - 14, top + row_height - 4), radius=9,
+                               fill="#1b2336" if index % 2 == 0 else "#171e2e")
+        draw.rounded_rectangle((24, top + 8, 111, top + 55), radius=5, fill="#29344d")
+        portrait = portraits.get(row.portrait)
+        if portrait is not None:
+            image.paste(ImageOps.fit(portrait, (88, 48), Image.Resampling.LANCZOS), (24, top + 8))
+        hero, face = fit(draw, row.hero, 19, 196, True)
+        draw.text((125, middle - 13), hero, anchor="lm", fill=STATS_WHITE, font=face)
+        role, face = fit(draw, row.role, 16, 196)
+        draw.text((125, middle + 12), role, anchor="lm", fill=STATS_MUTED, font=face)
+        result, background, color = (
+            ("Победа", "#193a34", "#83ebc7") if row.won is True else
+            ("Поражение", "#462630", "#ff9aa9") if row.won is False else
+            ("—", "#29344d", STATS_MUTED)
+        )
+        draw.rounded_rectangle((327, middle - 17, 430, middle + 16), radius=8, fill=background)
+        draw.text((378, middle), result, anchor="mm", fill=color, font=font(14, True))
+        kda_size = 14 if len(row.kda) > 13 else 17
+        draw.text((485, middle), row.kda, anchor="mm", fill=STATS_WHITE, font=font(kda_size, True))
+        impact = row.impact
+        if type(impact) is int:
+            color = "#c69bff" if impact > 0 else "#ff9aa9" if impact < 0 else STATS_MUTED
+            draw.text((577, middle - 9), f"{impact:+d}" if impact else "0",
+                      anchor="mm", fill=color, font=font(16, True))
+            draw.rectangle((538, middle + 10, 616, middle + 14), fill="#30394c")
+            end = 577 + round(max(-50, min(50, impact)) * 39 / 50)
+            draw.rectangle((min(577, end), middle + 10, max(577, end), middle + 14), fill=color)
+        else:
+            draw.text((577, middle), "—", anchor="mm", fill=STATS_MUTED, font=font(16))
+        mode, face = fit(draw, row.mode, 16, 118)
+        draw.text((716, middle), mode, anchor="mm", fill=ROLE_BLUE, font=face)
+        if type(row.rank) is int and rank_badge(row.rank)[2] != "?":
+            medal = rank_medal(row.rank)
+            if medal is not None:
+                medal = medal.copy()
+                medal.thumbnail((44, 44), Image.Resampling.LANCZOS)
+                image.paste(medal, (805 - medal.width // 2, middle - medal.height // 2), medal)
+        else:
+            draw.text((805, middle), "—", anchor="mm", fill=STATS_MUTED, font=font(16))
+        draw.text((995, middle - 12), row.duration, anchor="rm", fill=STATS_WHITE, font=font(17, True))
+        start, face = fit(draw, row.start, 14, 155)
+        draw.text((995, middle + 12), start, anchor="rm", fill=STATS_MUTED, font=face)
+    draw.text((24, image.height - 13), "¹ Средний ранг участников матча", anchor="lm",
+              fill=STATS_MUTED, font=font(12))
+
+    output = io.BytesIO()
+    image.save(output, "PNG", optimize=True)
+    return output.getvalue()
