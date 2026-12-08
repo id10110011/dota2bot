@@ -639,11 +639,13 @@ class SteamStatus:
 
 
 class AdminMenu:
-    def __init__(self, telegram, monitor, user_id, steam=None):
+    def __init__(self, telegram, monitor, user_id, steam=None, *, status_chat_id=None):
         self.telegram = telegram
         self.monitor = monitor
         self.user_id = user_id
         self.steam = steam
+        self.status_chat_id = status_chat_id
+        self.bot_username = None
 
     async def reply(self, text, **options):
         await self.telegram.request(
@@ -654,14 +656,33 @@ class AdminMenu:
         message = update.get("message", {})
         sender = message.get("from", {})
         chat = message.get("chat", {})
-        if (
-            chat.get("type") != "private"
-            or chat.get("id") != self.user_id
-            or sender.get("id") != self.user_id
-        ):
-            return
         text = message.get("text", "").strip()
         command, _, arguments = text.partition(" ")
+        command, _, recipient = command.partition("@")
+        chat_id = chat.get("id")
+        group_status = (
+            command == "/status"
+            and chat.get("type") in {"group", "supergroup"}
+            and chat_id == self.status_chat_id
+        )
+        private_admin = (
+            self.user_id is not None
+            and chat.get("type") == "private"
+            and chat_id == self.user_id
+            and sender.get("id") == self.user_id
+        )
+        if not (group_status or private_admin):
+            return
+        if recipient:
+            if self.bot_username is None:
+                bot = await self.telegram.request("getMe")
+                self.bot_username = bot["username"].casefold()
+            if recipient.casefold() != self.bot_username:
+                return
+        if group_status:
+            topic = message.get("message_thread_id") if message.get("is_topic_message") else None
+            await self.reply_status(chat_id=chat_id, message_thread_id=topic)
+            return
         if command in {"/admin", "/start"}:
             await self.reply(
                 "Меню администратора",
@@ -693,16 +714,11 @@ class AdminMenu:
                 return
             self.monitor.set_interval(int(value))
             await self.reply(f"Интервал опроса установлен: {self.monitor.interval} сек.")
-        elif command in {"/status", "/statusinterval"}:
+        elif command == "/status":
+            await self.reply_status()
+        elif command == "/statusinterval":
             if self.steam is None:
                 await self.reply("Добавьте STEAM_API_KEY в .env и перезапустите бота.")
-                return
-            if command == "/status":
-                lines = ["Статус Steam"]
-                for account, name in self.monitor.players.items():
-                    label = self.steam.states.get(account, "Статус скрыт или недоступен")
-                    lines.append(f"{name} · {label}")
-                await self.reply_lines(lines)
                 return
             value = arguments.strip()
             if not value:
@@ -754,14 +770,33 @@ class AdminMenu:
             self.monitor.players[account] = name
             await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос запомнит последний матч.")
 
-    async def reply_lines(self, lines):
+    async def reply_status(self, *, chat_id=None, message_thread_id=None):
+        options = {}
+        if chat_id is not None:
+            options["chat_id"] = chat_id
+        if message_thread_id is not None:
+            options["message_thread_id"] = message_thread_id
+        if self.steam is None:
+            text = (
+                "Добавьте STEAM_API_KEY в .env и перезапустите бота."
+                if chat_id is None else "Проверка статуса Steam пока отключена."
+            )
+            await self.reply(text, **options)
+            return
+        lines = ["Статус Steam"]
+        for account, name in self.monitor.players.items():
+            label = self.steam.states.get(account, "Статус скрыт или недоступен")
+            lines.append(f"{name} · {label}")
+        await self.reply_lines(lines, **options)
+
+    async def reply_lines(self, lines, **options):
         chunk = ""
         for line in lines:
             if len(chunk) + len(line) > 1800:
-                await self.reply(chunk.rstrip())
+                await self.reply(chunk.rstrip(), **options)
                 chunk = ""
             chunk += line + "\n"
-        await self.reply(chunk.rstrip())
+        await self.reply(chunk.rstrip(), **options)
 
     async def poll(self):
         offset = 0
@@ -808,8 +843,11 @@ async def run(settings, resend_match=None):
                 tasks.create_task(poll_matches(monitor))
                 if steam is not None:
                     tasks.create_task(steam.poll())
-                if settings.admin_user_id is not None:
-                    menu = AdminMenu(monitor.telegram, monitor, settings.admin_user_id, steam)
+                if settings.admin_user_id is not None or settings.chat_id < 0:
+                    menu = AdminMenu(
+                        monitor.telegram, monitor, settings.admin_user_id, steam,
+                        status_chat_id=settings.chat_id,
+                    )
                     tasks.create_task(menu.poll())
 
 

@@ -489,3 +489,50 @@ def test_steam_group_notice_once_per_observed_session(tmp_path):
                 assert len(messages) == 2
 
     asyncio.run(scenario())
+
+
+def test_group_can_request_status_but_cannot_manage_players(tmp_path):
+    from types import SimpleNamespace
+
+    from bot import AdminMenu
+
+    replies = []
+
+    class MockTelegram:
+        async def request(self, method, **kwargs):
+            if method == "getMe":
+                return {"username": "Dota_Updates_Bot"}
+            assert method == "sendMessage"
+            replies.append(kwargs["json"])
+
+    async def scenario():
+        with closing(open_database(tmp_path / "group.sqlite3")) as db:
+            telegram = MockTelegram()
+            monitor = Monitor(db, None, telegram, {7: "Данек"})
+            steam = SimpleNamespace(states={7: "🎮 В Dota 2"})
+            menu = AdminMenu(telegram, monitor, 123, steam, status_chat_id=-100)
+            public_menu = AdminMenu(telegram, monitor, None, steam, status_chat_id=-100)
+
+            async def command(text, chat=-100, sender=456, handler=menu):
+                await handler.handle({"message": {
+                    "text": text, "from": {"id": sender},
+                    "chat": {"id": chat, "type": "supergroup"},
+                    "is_topic_message": True, "message_thread_id": 25,
+                }})
+
+            await command("/status", chat=-999)
+            await command("/status@OtherBot")
+            await command("/interval 180", sender=123)
+            await command("/removeplayer 7", sender=123)
+            await command("/addplayer 8 Someone")
+            assert not replies
+            assert monitor.players == {7: "Данек"}
+            assert monitor.interval == 240
+            await command("/status@dota_updates_bot")
+            await command("/status", handler=public_menu)
+            assert replies == [{
+                "chat_id": -100, "message_thread_id": 25,
+                "text": "Статус Steam\nДанек · 🎮 В Dota 2",
+            }] * 2
+
+    asyncio.run(scenario())
