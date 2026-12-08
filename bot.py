@@ -24,6 +24,11 @@ OPENDOTA = "https://api.opendota.com/api"
 PAGE_SIZE = 50
 MIN_POLL_SECONDS = 180
 MAX_POLL_SECONDS = 600
+STEAM_SUMMARIES = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
+STEAM_ID_BASE = 76561197960265728
+STEAM_BATCH_SIZE = 100
+DEFAULT_STATUS_SECONDS = 30
+MAX_STATUS_SECONDS = 3600
 MATCH_TIMEZONE = timezone(timedelta(hours=3))
 ITEM_SLOTS = (
     *(f"item_{slot}" for slot in range(6)),
@@ -46,6 +51,7 @@ class Settings:
     database: Path
     interval: int
     admin_user_id: int | None = None
+    steam_api_key: str = ""
 
     @classmethod
     def load(cls, path: Path):
@@ -78,7 +84,10 @@ class Settings:
         if admin and not re.fullmatch(r"[1-9][0-9]{0,15}", admin):
             raise ValueError("ADMIN_USER_ID должен быть числовым ID пользователя Telegram")
         database = path.parent / config.get("database", "data/bot.sqlite3")
-        return cls(players, int(chat), token, database, interval, int(admin) if admin else None)
+        steam_key = (os.environ.get("STEAM_API_KEY") or local_env.get("STEAM_API_KEY") or "").strip()
+        return cls(
+            players, int(chat), token, database, interval, int(admin) if admin else None, steam_key
+        )
 
 
 async def json_request(client, service, method, url, **kwargs):
@@ -339,6 +348,9 @@ def open_database(path):
             name TEXT PRIMARY KEY,
             value INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS removed_players (
+            account_id INTEGER PRIMARY KEY
+        );
         CREATE TABLE IF NOT EXISTS admin_players (
             account_id INTEGER PRIMARY KEY,
             name TEXT NOT NULL
@@ -378,6 +390,30 @@ def open_database(path):
     return db
 
 
+def read_interval(db, name, default):
+    row = db.execute("SELECT value FROM bot_settings WHERE name = ?", (name,)).fetchone()
+    return row[0] if row else default
+
+
+def save_interval(db, name, seconds):
+    with db:
+        db.execute(
+            """INSERT INTO bot_settings VALUES (?, ?)
+               ON CONFLICT(name) DO UPDATE SET value = excluded.value""",
+            (name, seconds),
+        )
+
+
+async def wait_for_poll(started, interval, changed):
+    loop = asyncio.get_running_loop()
+    while (remaining := started + interval() - loop.time()) > 0:
+        try:
+            await asyncio.wait_for(changed.wait(), timeout=remaining)
+        except TimeoutError:
+            return
+        changed.clear()
+
+
 class Monitor:
     def __init__(self, db, dota, telegram, players, interval=240):
         self.db = db
@@ -385,30 +421,20 @@ class Monitor:
         self.telegram = telegram
         self.players = dict(players)
         for account, name in db.execute("SELECT account_id, name FROM admin_players"):
-            self.players.setdefault(account, name)
+            self.players[account] = name
+        for (account,) in db.execute("SELECT account_id FROM removed_players"):
+            self.players.pop(account, None)
         self.catalogs = None
-        row = db.execute("SELECT value FROM bot_settings WHERE name = 'poll_seconds'").fetchone()
-        self.interval = row[0] if row else interval
+        self.interval = read_interval(db, "poll_seconds", interval)
         self.interval_changed = asyncio.Event()
 
     def set_interval(self, seconds):
-        with self.db:
-            self.db.execute(
-                """INSERT INTO bot_settings VALUES ('poll_seconds', ?)
-                   ON CONFLICT(name) DO UPDATE SET value = excluded.value""",
-                (seconds,),
-            )
+        save_interval(self.db, "poll_seconds", seconds)
         self.interval = seconds
         self.interval_changed.set()
 
     async def wait_for_next_poll(self, started):
-        loop = asyncio.get_running_loop()
-        while (remaining := started + self.interval - loop.time()) > 0:
-            try:
-                await asyncio.wait_for(self.interval_changed.wait(), timeout=remaining)
-            except TimeoutError:
-                return
-            self.interval_changed.clear()
+        await wait_for_poll(started, lambda: self.interval, self.interval_changed)
 
     async def discover(self, account):
         row = self.db.execute(
@@ -416,7 +442,7 @@ class Monitor:
         ).fetchone()
         checkpoint = row[0] if row else None
         found = await self.dota.history(account, checkpoint)
-        if not found and checkpoint is not None:
+        if account not in self.players or (not found and checkpoint is not None):
             return
 
         with self.db:
@@ -523,11 +549,71 @@ class Monitor:
         return delivered
 
 
+class SteamStatus:
+    def __init__(self, client, key, monitor):
+        self.client = client
+        self.key = key
+        self.monitor = monitor
+        self.interval = read_interval(monitor.db, "status_seconds", DEFAULT_STATUS_SECONDS)
+        self.changed = asyncio.Event()
+        self.states = {}
+
+    def set_interval(self, seconds):
+        save_interval(self.monitor.db, "status_seconds", seconds)
+        self.interval = seconds
+        self.changed.set()
+
+    def effective_interval(self):
+        # Limit the average to one request per second even with multiple batches.
+        batches = (len(self.monitor.players) + STEAM_BATCH_SIZE - 1) // STEAM_BATCH_SIZE
+        return max(self.interval, batches)
+
+    async def refresh(self):
+        accounts = tuple(self.monitor.players)
+        states = {}
+        for start in range(0, len(accounts), STEAM_BATCH_SIZE):
+            batch = {str(STEAM_ID_BASE + account): account for account in accounts[start:start + STEAM_BATCH_SIZE]}
+            payload = await json_request(
+                self.client, "Steam", "GET", STEAM_SUMMARIES,
+                params={"key": self.key, "steamids": ",".join(batch)},
+            )
+            root = payload.get("response") if isinstance(payload, dict) else None
+            profiles = root.get("players") if isinstance(root, dict) else None
+            if not isinstance(profiles, list):
+                raise ApiError("Steam: некорректный список игроков")
+            for profile in profiles:
+                if not isinstance(profile, dict) or profile.get("steamid") not in batch:
+                    continue
+                game = profile.get("gameid")
+                if game is not None:
+                    label = "🎮 В Dota 2" if str(game) == "570" else "В другой игре"
+                elif profile.get("communityvisibilitystate") == 3:
+                    label = "Dota 2 не отображается"
+                else:
+                    label = "Статус скрыт или недоступен"
+                states[batch[profile["steamid"]]] = label
+        self.states = {account: label for account, label in states.items() if account in self.monitor.players}
+
+    async def poll(self):
+        loop = asyncio.get_running_loop()
+        while True:
+            started = loop.time()
+            try:
+                await self.refresh()
+            except ApiError as exc:
+                self.states.clear()
+                LOG.warning("Опрос статуса Steam: %s", exc)
+                await asyncio.sleep(max(60 if exc.status == 429 else 30, self.effective_interval()))
+                continue
+            await wait_for_poll(started, self.effective_interval, self.changed)
+
+
 class AdminMenu:
-    def __init__(self, telegram, monitor, user_id):
+    def __init__(self, telegram, monitor, user_id, steam=None):
         self.telegram = telegram
         self.monitor = monitor
         self.user_id = user_id
+        self.steam = steam
 
     async def reply(self, text, **options):
         await self.telegram.request(
@@ -551,7 +637,8 @@ class AdminMenu:
                 "Меню администратора",
                 reply_markup={
                     "keyboard": [
-                        [{"text": "/addplayer"}, {"text": "/players"}, {"text": "/interval"}],
+                        [{"text": "/addplayer"}, {"text": "/removeplayer"}, {"text": "/players"}],
+                        [{"text": "/interval"}, {"text": "/status"}, {"text": "/statusinterval"}],
                     ],
                     "resize_keyboard": True,
                 },
@@ -560,13 +647,7 @@ class AdminMenu:
             players = self.monitor.players
             lines = [f"Отслеживается игроков: {len(players)}"]
             lines.extend(f"{name} · {account}" for account, name in players.items())
-            chunk = ""
-            for line in lines:
-                if len(chunk) + len(line) > 1800:
-                    await self.reply(chunk.rstrip())
-                    chunk = ""
-                chunk += line + "\n"
-            await self.reply(chunk.rstrip())
+            await self.reply_lines(lines)
         elif command == "/interval":
             value = arguments.strip()
             if not value:
@@ -582,6 +663,44 @@ class AdminMenu:
                 return
             self.monitor.set_interval(int(value))
             await self.reply(f"Интервал опроса установлен: {self.monitor.interval} сек.")
+        elif command in {"/status", "/statusinterval"}:
+            if self.steam is None:
+                await self.reply("Добавьте STEAM_API_KEY в .env и перезапустите бота.")
+                return
+            if command == "/status":
+                lines = ["Статус Steam"]
+                for account, name in self.monitor.players.items():
+                    label = self.steam.states.get(account, "Статус скрыт или недоступен")
+                    lines.append(f"{name} · {label}")
+                await self.reply_lines(lines)
+                return
+            value = arguments.strip()
+            if not value:
+                await self.reply(f"Опрос Steam каждые {self.steam.effective_interval()} сек.\n"
+                                 "Чтобы изменить интервал, отправьте /statusinterval 30")
+                return
+            if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_STATUS_SECONDS:
+                await self.reply(f"Укажите интервал Steam от 1 до {MAX_STATUS_SECONDS} сек.")
+                return
+            self.steam.set_interval(int(value))
+            await self.reply(f"Интервал Steam: {self.steam.effective_interval()} сек.")
+        elif command == "/removeplayer":
+            value = arguments.strip()
+            if not re.fullmatch(r"[0-9]{1,10}", value):
+                await self.reply("Отправьте /removeplayer 412196175")
+                return
+            account = int(value)
+            if account not in self.monitor.players:
+                await self.reply(f"Аккаунт {account} не отслеживается.")
+                return
+            with self.monitor.db:
+                self.monitor.db.execute("INSERT OR IGNORE INTO removed_players VALUES (?)", (account,))
+                self.monitor.db.execute("DELETE FROM admin_players WHERE account_id = ?", (account,))
+                self.monitor.db.execute("DELETE FROM checkpoints WHERE account_id = ?", (account,))
+            name = self.monitor.players.pop(account)
+            if self.steam is not None:
+                self.steam.states.pop(account, None)
+            await self.reply(f"Игрок {name} · {account} удалён из мониторинга.")
         elif command == "/addplayer":
             parts = arguments.split(maxsplit=1)
             if not parts:
@@ -599,9 +718,19 @@ class AdminMenu:
                 await self.reply(f"Аккаунт {account} уже отслеживается.")
                 return
             with self.monitor.db:
+                self.monitor.db.execute("DELETE FROM removed_players WHERE account_id = ?", (account,))
                 self.monitor.db.execute("INSERT INTO admin_players VALUES (?, ?)", (account, name))
             self.monitor.players[account] = name
             await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос запомнит последний матч.")
+
+    async def reply_lines(self, lines):
+        chunk = ""
+        for line in lines:
+            if len(chunk) + len(line) > 1800:
+                await self.reply(chunk.rstrip())
+                chunk = ""
+            chunk += line + "\n"
+        await self.reply(chunk.rstrip())
 
     async def poll(self):
         offset = 0
@@ -641,15 +770,16 @@ async def run(settings, resend_match=None):
             if resend_match is not None:
                 await monitor.replay(resend_match)
                 return
-            if settings.admin_user_id is None:
-                if not monitor.players:
-                    raise ApiError("Добавьте игрока в config.toml или настройте ADMIN_USER_ID для меню")
-                await poll_matches(monitor)
-                return
-            menu = AdminMenu(monitor.telegram, monitor, settings.admin_user_id)
+            if settings.admin_user_id is None and not monitor.players:
+                raise ApiError("Добавьте игрока в config.toml или настройте ADMIN_USER_ID для меню")
+            steam = SteamStatus(client, settings.steam_api_key, monitor) if settings.steam_api_key else None
             async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(menu.poll())
                 tasks.create_task(poll_matches(monitor))
+                if steam is not None:
+                    tasks.create_task(steam.poll())
+                if settings.admin_user_id is not None:
+                    menu = AdminMenu(monitor.telegram, monitor, settings.admin_user_id, steam)
+                    tasks.create_task(menu.poll())
 
 
 def main():

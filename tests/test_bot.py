@@ -361,3 +361,73 @@ def test_pending_plain_caption_is_escaped_once(tmp_path):
     for _ in range(2):
         with closing(open_database(path)) as db:
             assert db.execute("SELECT caption FROM outbox").fetchone() == ("A &lt; B &amp; C",)
+
+
+def test_steam_status_batches_accounts_and_keeps_intervals_separate(tmp_path):
+    from bot import STEAM_ID_BASE, AdminMenu, SteamStatus
+
+    requests = []
+    replies = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"response": {"players": [
+            {"steamid": str(STEAM_ID_BASE + 1), "gameid": "570"},
+            {"steamid": str(STEAM_ID_BASE + 2), "gameid": "440"},
+            {"steamid": str(STEAM_ID_BASE + 3), "communityvisibilitystate": 1},
+        ]}})
+
+    class MockTelegram:
+        async def request(self, method, *, json):
+            assert method == "sendMessage"
+            replies.append(json["text"])
+
+    async def scenario():
+        path = tmp_path / "steam.sqlite3"
+        players = {1: "A", 2: "B", 3: "C"}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with closing(open_database(path)) as db:
+                telegram = MockTelegram()
+                monitor = Monitor(db, None, telegram, players, interval=240)
+                steam = SteamStatus(client, "test-key", monitor)
+                admin = AdminMenu(telegram, monitor, 123, steam)
+
+                async def command(text, sender=123):
+                    await admin.handle({"message": {
+                        "from": {"id": sender},
+                        "chat": {"id": sender, "type": "private"},
+                        "text": text,
+                    }})
+
+                await steam.refresh()
+                await command("/status")
+                assert "A · 🎮 В Dota 2" in replies[-1]
+                assert "B · В другой игре" in replies[-1]
+                assert "C · Статус скрыт" in replies[-1]
+                await command("/statusinterval 1")
+                assert steam.interval == 1
+                assert monitor.interval == 240
+                await command("/statusinterval 0")
+                assert steam.interval == 1
+                await command("/removeplayer 1", sender=456)
+                assert 1 in monitor.players
+                await command("/removeplayer 1")
+                assert 1 not in monitor.players
+                assert 1 not in steam.states
+                await steam.refresh()
+            with closing(open_database(path)) as db:
+                monitor = Monitor(db, None, telegram, players)
+                assert monitor.players == {2: "B", 3: "C"}
+                assert SteamStatus(client, "test-key", monitor).interval == 1
+                admin = AdminMenu(telegram, monitor, 123)
+                await admin.handle({"message": {
+                    "from": {"id": 123}, "chat": {"id": 123, "type": "private"},
+                    "text": "/addplayer 1 Новое имя",
+                }})
+            with closing(open_database(path)) as db:
+                assert Monitor(db, None, telegram, players).players[1] == "Новое имя"
+
+    asyncio.run(scenario())
+    assert len(requests) == 2
+    assert requests[0].url.params["steamids"] == ",".join(str(STEAM_ID_BASE + i) for i in (1, 2, 3))
+    assert requests[1].url.params["steamids"] == ",".join(str(STEAM_ID_BASE + i) for i in (2, 3))
