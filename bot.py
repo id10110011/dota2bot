@@ -27,6 +27,7 @@ STEAM_SUMMARIES = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2
 STEAM_ID_BASE = 76561197960265728
 STEAM_BATCH_SIZE = 100
 DEFAULT_STATUS_SECONDS = 30
+TELEGRAM_RETRY_SECONDS = 15
 MAX_STATUS_SECONDS = 3600
 MATCH_TIMEZONE = timezone(timedelta(hours=3))
 ITEM_SLOTS = (
@@ -37,10 +38,11 @@ ITEM_SLOTS = (
 
 
 class ApiError(Exception):
-    def __init__(self, message, status=None, *, connection_failed=False):
+    def __init__(self, message, status=None, *, connection_failed=False, retry_after=0):
         super().__init__(message)
         self.status = status
         self.connection_failed = connection_failed
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -106,16 +108,22 @@ async def json_request(client, service, method, url, **kwargs):
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         detail = ""
+        retry_after = 0
         if service == "Telegram":
             try:
                 payload = exc.response.json()
             except ValueError:
                 payload = None
+            if status == 429 and isinstance(payload, dict):
+                parameters = payload.get("parameters")
+                delay = parameters.get("retry_after") if isinstance(parameters, dict) else None
+                if type(delay) is int and delay > 0:
+                    retry_after = delay
             if isinstance(payload, dict) and isinstance(payload.get("description"), str):
                 token = url.split("/bot", 1)[1].split("/", 1)[0]
                 description = payload["description"].replace(token, "[скрыто]")
                 detail = ": " + " ".join(description.split())[:200]
-        raise ApiError(f"{service}: HTTP {status}{detail}", status) from None
+        raise ApiError(f"{service}: HTTP {status}{detail}", status, retry_after=retry_after) from None
     except (httpx.RequestError, httpx.InvalidURL, ValueError) as exc:
         raise ApiError(
             f"{service}: {type(exc).__name__}",
@@ -252,7 +260,7 @@ class Telegram:
         self.url = f"https://api.telegram.org/bot{token}"
         self.chat_id = chat_id
 
-    async def send(self, message, photo=None, caption=None):
+    async def send(self, message, photo=None, caption=None, *, quick_retry=True):
         if photo is not None:
             try:
                 data = {"chat_id": str(self.chat_id), "caption": message[:500]}
@@ -260,6 +268,7 @@ class Telegram:
                     data.update(caption=caption, parse_mode="HTML")
                 await self.request(
                     "sendPhoto",
+                    quick_retry=quick_retry,
                     data=data,
                     files={"photo": ("match.png", photo, "image/png")},
                 )
@@ -268,12 +277,14 @@ class Telegram:
                 if exc.status not in (400, 413):
                     raise
                 LOG.warning("Telegram отклонил карточку, пробую отправить текст: %s", exc)
-        await self.request("sendMessage", json={"chat_id": self.chat_id, "text": message})
+        await self.request(
+            "sendMessage", quick_retry=quick_retry, json={"chat_id": self.chat_id, "text": message},
+        )
         return "текст"
 
-    async def request(self, method, **kwargs):
+    async def request(self, method, *, quick_retry=True, **kwargs):
         sending = method in {"sendMessage", "sendPhoto"}
-        delays = (1, 3, None) if sending else (None,)
+        delays = (1, 3, None) if sending and quick_retry else (None,)
         if sending:
             kwargs.setdefault("timeout", httpx.Timeout(20, connect=6))
         for delay in delays:
@@ -589,6 +600,7 @@ class Monitor:
         self.catalogs = None
         self.interval = read_interval(db, "poll_seconds", interval)
         self.interval_changed = asyncio.Event()
+        self.outbox_ready = asyncio.Event()
 
     def set_interval(self, seconds):
         save_interval(self.db, "poll_seconds", seconds)
@@ -651,6 +663,7 @@ class Monitor:
                    ON CONFLICT(match_id) DO UPDATE SET processed = 1""",
                 (match_id,),
             )
+        self.outbox_ready.set()
 
     async def cycle(self):
         for account in tuple(self.players):
@@ -675,12 +688,20 @@ class Monitor:
                 except ApiError as exc:
                     LOG.warning("Матч %s: %s", match_id, exc)
 
-        await self.deliver()
+    async def poll_outbox(self):
+        while True:
+            self.outbox_ready.clear()
+            delay = await self.deliver()
+            if delay is None:
+                await self.outbox_ready.wait()
+            else:
+                LOG.info("Повтор отправки в Telegram через %s сек.", delay)
+                await asyncio.sleep(delay)
 
     async def replay(self, match_id, *, full_party=False):
         self.catalogs = await self.dota.catalogs()
         await self.prepare(match_id, replay=True, full_party=full_party)
-        if not await self.deliver(match_id):
+        if await self.deliver(match_id) is not None:
             raise ApiError("Отправка не завершена. Сообщение осталось в очереди")
 
     async def deliver(self, only_match=None):
@@ -690,14 +711,14 @@ class Monitor:
             query += " AND match_id = ?"
             params = (only_match,)
         outbox = self.db.execute(query + " ORDER BY match_id, group_key", params).fetchall()
-        delivered = True
+        retry_delay = None
         for match_id, key, body, photo, caption in outbox:
             LOG.info("Матч %s: отправляю в чат %s", match_id, self.telegram.chat_id)
             try:
-                kind = await self.telegram.send(body, photo, caption)
+                kind = await self.telegram.send(body, photo, caption, quick_retry=False)
             except ApiError as exc:
                 LOG.warning("Отправка матча %s: %s", match_id, exc)
-                delivered = False
+                retry_delay = max(TELEGRAM_RETRY_SECONDS, exc.retry_after)
                 if exc.status == 400:
                     continue
                 break
@@ -707,7 +728,7 @@ class Monitor:
                     (match_id, key),
                 )
             LOG.info("Матч %s отправлен (%s)", match_id, kind)
-        return delivered
+        return retry_delay
 
 
 class SteamStatus:
@@ -1003,6 +1024,7 @@ async def run(settings, resend_match=None, *, full_party=False):
             steam = SteamStatus(client, settings.steam_api_key, monitor) if settings.steam_api_key else None
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(poll_matches(monitor))
+                tasks.create_task(monitor.poll_outbox())
                 if steam is not None:
                     tasks.create_task(steam.poll())
                 if settings.admin_user_id is not None or settings.chat_id < 0:

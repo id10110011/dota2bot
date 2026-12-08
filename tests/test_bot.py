@@ -142,6 +142,7 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
                     db.execute("INSERT INTO discoveries VALUES (11, 99)")
                 match_ids.insert(0, 11)
                 await monitor.cycle()
+                assert await monitor.deliver() == 15
                 sent, card, caption = db.execute("SELECT sent, photo, caption FROM outbox").fetchone()
                 assert sent == 0
                 assert caption == "🏆 Победа\n🎮 Danya &lt;mid&gt;&amp;  <b>Данек</b>\n🎮 <b>Саша</b>\n🕒 01.01.2024 01:00"
@@ -153,7 +154,9 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
             with closing(open_database(database)) as db:
                 monitor = Monitor(db, dota, telegram, players)
                 await monitor.cycle()
+                assert await monitor.deliver() is None
                 await monitor.cycle()
+                assert await monitor.deliver() is None
                 assert db.execute("SELECT sent FROM outbox").fetchall() == [(1,)]
                 with db:
                     db.execute("UPDATE checkpoints SET match_id = 10")
@@ -695,3 +698,50 @@ def test_telegram_retries_only_failures_to_establish_connection(monkeypatch, cap
     assert attempts == ["sendPhoto"] * 4
     assert delays == [1, 3]
     assert "123:test-token" not in caplog.text
+
+
+def test_outbox_retries_without_polling_stratz_and_respects_telegram_limit(tmp_path, monkeypatch):
+    from contextlib import suppress
+
+    delays = []
+    attempts = []
+
+    async def scenario():
+        sent = asyncio.Event()
+
+        async def record_delay(seconds):
+            delays.append(seconds)
+            assert db.execute("SELECT sent FROM outbox").fetchone() == (0,)
+
+        def respond(request):
+            assert request.url.host == "api.telegram.org"
+            assert request.url.path.endswith("/sendPhoto")
+            attempts.append(request)
+            if len(attempts) == 1:
+                raise httpx.ConnectError("unavailable", request=request)
+            if len(attempts) == 2:
+                return httpx.Response(429, json={
+                    "ok": False, "description": "Too Many Requests", "parameters": {"retry_after": 25},
+                })
+            sent.set()
+            return httpx.Response(200, json={"ok": True})
+
+        monkeypatch.setattr(asyncio, "sleep", record_delay)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with closing(open_database(tmp_path / "outbox.sqlite3")) as db:
+                with db:
+                    db.execute("INSERT INTO outbox (match_id, group_key, body, photo) VALUES (42, 'match', 'Match', ?)",
+                               (b"png",))
+                monitor = Monitor(db, None, Telegram(client, "test-token", -123), {})
+                worker = asyncio.create_task(monitor.poll_outbox())
+                try:
+                    await asyncio.wait_for(sent.wait(), timeout=1)
+                    assert db.execute("SELECT sent FROM outbox").fetchone() == (1,)
+                finally:
+                    worker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker
+
+    asyncio.run(scenario())
+    assert len(attempts) == 3
+    assert delays == [15, 25]
