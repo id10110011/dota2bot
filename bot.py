@@ -397,7 +397,7 @@ def player_role(player):
             "SAFE_LANE": "Керри", "MID_LANE": "Мидер", "OFF_LANE": "Офлейнер",
             1: "Керри", 2: "Мидер", 3: "Офлейнер",
         }
-        return core_lanes.get(player.get("lane"), "Роль не уточнена")
+        return core_lanes.get(player.get("lane"), "Кор")
     return {1: "Саппорт", 2: "Хард-саппорт"}.get(role, "Роль неизвестна")
 
 
