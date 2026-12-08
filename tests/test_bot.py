@@ -143,10 +143,10 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
                 assert sent == 0
                 assert caption == "🏆 Победа\n🎮 Danya &lt;mid&gt;&amp;  <b>Данек</b>\n🎮 <b>Саша</b>\n🕒 01.01.2024 01:00"
                 with Image.open(io.BytesIO(card)) as rendered:
-                    assert rendered.size == (1720, 1586)
-                    assert rendered.getpixel((1410, 205)) == (19, 92, 181)
-                    assert rendered.getpixel((550, 205)) == (19, 92, 181)
-                    assert rendered.getpixel((510, 340)) == (19, 92, 181)
+                    assert rendered.size == (1720, 1540)
+                    assert rendered.getpixel((1410, 159)) == (19, 92, 181)
+                    assert rendered.getpixel((550, 159)) == (19, 92, 181)
+                    assert rendered.getpixel((510, 294)) == (19, 92, 181)
             with closing(open_database(database)) as db:
                 monitor = Monitor(db, dota, telegram, players)
                 await monitor.cycle()
@@ -598,7 +598,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
                 {
                     **player(index + 1, index, party),
                     "isRadiant": True,
-                    "steamAccount": {"name": f"Nick{index + 1}"},
+                    "steamAccount": {"name": f"Nick{index + 1}", "seasonRank": 34 + index},
                 }
                 for index in range(5)
             ] + [{**player(9, 5, party), "isRadiant": False}],
@@ -623,4 +623,16 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
     asyncio.run(scenario())
     [(subtitle, cards)] = rendered
     assert [card.party_number for card in cards] == numbers
+    assert [card.season_rank for card in cards] == [34, 35, 36, 37, 38, None]
     assert [card.name for card in cards[2:5]] == ["Nick3", "Nick4", "Nick5"]
+
+
+
+@pytest.mark.parametrize(("rank", "label"), [
+    (34, "Рыцарь 4"), (62, "Властелин 2"), (80, "Титан"),
+    (None, "Звание неизвестно"), (0, "Звание неизвестно"),
+])
+def test_rank_badge_uses_individual_season_tier(rank, label):
+    from cards import rank_badge
+
+    assert rank_badge(rank)[0] == label

@@ -176,7 +176,7 @@ class Stratz:
                    game_mode: gameMode lobby_type: lobbyType
                    players {
                      account_id: steamAccountId isRadiant player_slot: playerSlot
-                     party_id: partyId steamAccount { name }
+                     party_id: partyId steamAccount { name seasonRank }
                      hero_id: heroId gold_per_min: goldPerMinute kills deaths assists
                      item_0: item0Id item_1: item1Id item_2: item2Id
                      item_3: item3Id item_4: item4Id item_5: item5Id
@@ -197,6 +197,7 @@ class Stratz:
                 profile = player.get("steamAccount")
                 if isinstance(profile, dict):
                     player["personaname"] = profile.get("name")
+                    player["season_rank"] = profile.get("seasonRank")
                 slot, radiant = player.get("player_slot"), player.get("isRadiant")
                 if type(slot) is int and 0 <= slot <= 255 and type(radiant) is bool:
                     player["player_slot"] = (slot & 127) + (0 if radiant else 128)
@@ -443,6 +444,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
             radiant=player["player_slot"] < 128,
             party_number=party_numbers.get(effective_party(player)),
             tracked=name is not None,
+            season_rank=player.get("season_rank"),
         ))
     yield "match", "\n\n".join(lines), radiant_win, subtitle, cards, "\n".join(caption_lines)
 

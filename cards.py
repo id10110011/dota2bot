@@ -10,6 +10,17 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 CDN = "https://cdn.cloudflare.steamstatic.com"
+GPM_GOLD = "#f6ca63"
+RANKS = {
+    1: ("Рекрут", "#a9b393"),
+    2: ("Страж", "#b3c998"),
+    3: ("Рыцарь", "#daae78"),
+    4: ("Герой", "#80d9ac"),
+    5: ("Легенда", "#8ad7ed"),
+    6: ("Властелин", "#c5a5ff"),
+    7: ("Божество", "#f0e2b9"),
+    8: ("Титан", "#ffd572"),
+}
 
 
 @dataclass(frozen=True)
@@ -24,6 +35,7 @@ class PlayerCard:
     display_name: str | None = None
     party_number: int | None = None
     tracked: bool = False
+    season_rank: int | None = None
 
 
 @lru_cache(maxsize=32)
@@ -63,24 +75,39 @@ async def artwork(client, path):
         return None
 
 
+def rank_badge(rank):
+    if type(rank) is int:
+        tier, stars = divmod(rank, 10)
+        if tier in RANKS and (tier == 8 or 1 <= stars <= 5):
+            name, color = RANKS[tier]
+            return (name if tier == 8 else f"{name} {stars}"), color, "✦" if tier == 8 else str(stars)
+    return "Звание неизвестно", "#8996b6", "?"
+
+
+def draw_rank_badge(draw, x, y, rank):
+    label, color, symbol = rank_badge(rank)
+    outline = (
+        (x, y + 6), (x + 17, y), (x + 34, y + 6), (x + 34, y + 24),
+        (x + 17, y + 36), (x, y + 24),
+    )
+    draw.polygon(outline, fill="#131b30", outline=color, width=2)
+    draw.text((x + 17, y + 17), symbol, anchor="mm", font=font(17, True), fill=color)
+    draw.text((x + 45, y + 6), label, font=font(19, True), fill=color)
+
+
 async def render_card(client, radiant_win, subtitle, players):
     paths = dict.fromkeys(path for p in players for path in (p.portrait, *p.slots) if path)
     results = await asyncio.gather(*(artwork(client, path) for path in paths))
     assets = dict(zip(paths, results, strict=True))
     teams = ([p for p in players if p.radiant], [p for p in players if not p.radiant])
-    panel, header, row = 860, 178, 278
+    panel, header, row = 860, 132, 278
     width, height = panel * 2, header + row * max(map(len, teams)) + 18
     colors = ("#68e7bd", "#ff818e")
     image = Image.new("RGB", (width, height), "#101426")
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, width, 8), fill=colors[0 if radiant_win else 1])
-    winner = "Radiant" if radiant_win else "Dire"
-    draw.text((34, 20), f"ПОБЕДА {winner.upper()}", font=font(46, True), fill="#f3f5ff")
     title, face = fit(draw, subtitle, 23, width - 72)
-    draw.text((36, 82), title, font=face, fill="#acbad5")
-    if any(player.party_number is not None for player in players):
-        draw.text((width - 34, 84), "Одинаковый номер — одна пати",
-                  anchor="ra", font=font(22), fill="#acbad5")
+    draw.text((36, 27), title, font=face, fill="#acbad5")
 
     def tile(x, y, w, h, path, label=""):
         source = assets.get(path)
@@ -96,9 +123,11 @@ async def render_card(client, radiant_win, subtitle, players):
     for team_index, team in enumerate(teams):
         x0 = team_index * panel
         accent = colors[team_index]
-        team_name = ("RADIANT", "DIRE")[team_index]
-        draw.text((x0 + 34, 126), team_name, font=font(30, True), fill=accent)
-        draw.line((x0 + 193, 145, x0 + panel - 28, 145), fill=accent, width=2)
+        won = (team_index == 0) == radiant_win
+        side = ("сил Света", "сил Тьмы")[team_index]
+        title = f"{'Победа' if won else 'Поражение'} {side}"
+        draw.text((x0 + 34, 76), title, font=font(30, True), fill=accent)
+        draw.line((x0 + 34, 116, x0 + panel - 28, 116), fill=accent, width=2)
         for index, player in enumerate(team):
             top = header + index * row
             draw.rounded_rectangle(
@@ -114,8 +143,9 @@ async def render_card(client, radiant_win, subtitle, players):
                 draw.text((x0 + 57 + name_width, top + 27), display, font=display_face, fill=accent)
             hero, face = fit(draw, player.hero, 25, 428)
             draw.text((x0 + 42, top + 72), hero, font=face, fill="#a9b9de")
-            draw.text((x0 + 42, top + 135), player.stats, font=font(32, True), fill=accent)
+            draw.text((x0 + 42, top + 135), player.stats, font=font(32, True), fill=GPM_GOLD)
             draw.text((x0 + 42, top + 187), player.kda, font=font(23), fill="#f3f5ff")
+            draw_rank_badge(draw, x0 + 42, top + 218, player.season_rank)
             if player.party_number is not None:
                 party_color = party_colors[(player.party_number - 1) % len(party_colors)]
                 draw.ellipse((x0 + 413, top + 208, x0 + 455, top + 250), fill="#101426",
