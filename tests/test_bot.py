@@ -214,3 +214,62 @@ def test_photo_rejection_logs_redacted_reason_and_sends_text(caplog):
     assert methods == ["sendPhoto", "sendMessage"]
     assert "invalid photo" in caplog.text
     assert token not in caplog.text
+
+
+def test_admin_menu_only_allows_configured_user_and_persists_players(tmp_path):
+    import json
+
+    from bot import AdminMenu
+
+    replies = []
+    histories = []
+
+    def respond(request):
+        if request.url.path.endswith("/sendMessage"):
+            replies.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True})
+        assert request.url.path.endswith("/players/456/matches")
+        histories.append(request.url)
+        return httpx.Response(200, json=[])
+
+    def update(text, user=123, chat_id=123, chat_type="private"):
+        return {"message": {
+            "from": {"id": user},
+            "chat": {"id": chat_id, "type": chat_type},
+            "text": text,
+        }}
+
+    async def scenario():
+        database = tmp_path / "bot.sqlite3"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            dota, telegram = OpenDota(client), Telegram(client, "fake", -100)
+            with closing(open_database(database)) as db:
+                monitor = Monitor(db, dota, telegram, {7: "Из конфига"})
+                admin = AdminMenu(telegram, monitor, 123, 240)
+                await admin.handle(update("/addplayer 456 Новый игрок", user=999))
+                await admin.handle(update("/addplayer 456 Новый игрок", chat_type="group"))
+                await admin.handle(update("/players", chat_id=999))
+                assert not replies
+                assert monitor.players == {7: "Из конфига"}
+                await admin.handle(update("/admin"))
+                await admin.handle(update("/addplayer 4294967296 Слишком большой ID"))
+                await admin.handle(update("/addplayer 456 Новый игрок"))
+                await admin.handle(update("/addplayer 456 Другой ник"))
+                await admin.handle(update("/players"))
+                await admin.handle(update("/interval"))
+                assert monitor.players == {7: "Из конфига", 456: "Новый игрок"}
+                await monitor.discover(456)
+                assert histories
+            with closing(open_database(database)) as db:
+                monitor = Monitor(db, dota, telegram, {7: "Из конфига"})
+                assert monitor.players == {7: "Из конфига", 456: "Новый игрок"}
+
+    asyncio.run(scenario())
+    assert all(reply["chat_id"] == 123 for reply in replies)
+    assert "keyboard" in replies[0]["reply_markup"]
+    assert "корректный" in replies[1]["text"]
+    assert "уже отслеживается" in replies[3]["text"]
+    assert "Отслеживается игроков: 2" in replies[4]["text"]
+    assert "Из конфига · 7" in replies[4]["text"]
+    assert "Новый игрок · 456" in replies[4]["text"]
+    assert "240 сек." in replies[5]["text"]

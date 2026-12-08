@@ -40,6 +40,7 @@ class Settings:
     token: str
     database: Path
     interval: int
+    admin_user_id: int | None = None
 
     @classmethod
     def load(cls, path: Path):
@@ -54,8 +55,6 @@ class Settings:
             if account_id in players or not name or len(name) > 64 or not name.isprintable():
                 raise ValueError("Укажите уникальные аккаунты и имена длиной от 1 до 64 символов")
             players[account_id] = name
-        if not players:
-            raise ValueError("Добавьте хотя бы одного игрока в конфигурацию")
         interval = config.get("poll_seconds", 240)
         if type(interval) is not int or not 180 <= interval <= 300:
             raise ValueError("poll_seconds должен быть от 180 до 300")
@@ -70,8 +69,11 @@ class Settings:
             raise ValueError("Задайте BOT_TOKEN в .env или переменных окружения")
         if not re.fullmatch(r"-?[0-9]+", chat) or not int(chat):
             raise ValueError("Задайте числовой CHAT_ID в .env или переменных окружения")
+        admin = (os.environ.get("ADMIN_USER_ID") or local_env.get("ADMIN_USER_ID") or "").strip()
+        if admin and not re.fullmatch(r"[1-9][0-9]{0,15}", admin):
+            raise ValueError("ADMIN_USER_ID должен быть числовым ID пользователя Telegram")
         database = path.parent / config.get("database", "data/bot.sqlite3")
-        return cls(players, int(chat), token, database, interval)
+        return cls(players, int(chat), token, database, interval, int(admin) if admin else None)
 
 
 async def json_request(client, service, method, url, **kwargs):
@@ -170,7 +172,8 @@ class Telegram:
             self.client, "Telegram", "POST", f"{self.url}/{method}", **kwargs
         )
         if not isinstance(response, dict) or response.get("ok") is not True:
-            raise ApiError("Telegram отклонил сообщение")
+            raise ApiError(f"Telegram отклонил запрос {method}")
+        return response.get("result")
 
 
 @dataclass(frozen=True)
@@ -284,6 +287,10 @@ def open_database(path):
     db = sqlite3.connect(path)
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS admin_players (
+            account_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS checkpoints (
             account_id INTEGER PRIMARY KEY,
             match_id INTEGER NOT NULL
@@ -311,7 +318,9 @@ class Monitor:
         self.db = db
         self.dota = dota
         self.telegram = telegram
-        self.players = players
+        self.players = dict(players)
+        for account, name in db.execute("SELECT account_id, name FROM admin_players"):
+            self.players.setdefault(account, name)
         self.catalogs = None
 
     async def discover(self, account):
@@ -365,7 +374,7 @@ class Monitor:
             )
 
     async def cycle(self):
-        for account in self.players:
+        for account in tuple(self.players):
             try:
                 await self.discover(account)
             except ApiError as exc:
@@ -420,6 +429,101 @@ class Monitor:
         return delivered
 
 
+class AdminMenu:
+    def __init__(self, telegram, monitor, user_id, interval):
+        self.telegram = telegram
+        self.monitor = monitor
+        self.user_id = user_id
+        self.interval = interval
+
+    async def reply(self, text, **options):
+        await self.telegram.request(
+            "sendMessage", json={"chat_id": self.user_id, "text": text, **options}
+        )
+
+    async def handle(self, update):
+        message = update.get("message", {})
+        sender = message.get("from", {})
+        chat = message.get("chat", {})
+        if (
+            chat.get("type") != "private"
+            or chat.get("id") != self.user_id
+            or sender.get("id") != self.user_id
+        ):
+            return
+        text = message.get("text", "").strip()
+        command, _, arguments = text.partition(" ")
+        if command in {"/admin", "/start"}:
+            await self.reply(
+                "Меню администратора",
+                reply_markup={
+                    "keyboard": [
+                        [{"text": "/addplayer"}, {"text": "/players"}, {"text": "/interval"}],
+                    ],
+                    "resize_keyboard": True,
+                },
+            )
+        elif command == "/players":
+            players = self.monitor.players
+            lines = [f"Отслеживается игроков: {len(players)}"]
+            lines.extend(f"{name} · {account}" for account, name in players.items())
+            chunk = ""
+            for line in lines:
+                if len(chunk) + len(line) > 1800:
+                    await self.reply(chunk.rstrip())
+                    chunk = ""
+                chunk += line + "\n"
+            await self.reply(chunk.rstrip())
+        elif command == "/interval":
+            await self.reply(f"Опрос истории OpenDota каждые {self.interval} сек.")
+        elif command == "/addplayer":
+            parts = arguments.split(maxsplit=1)
+            if not parts:
+                await self.reply("Отправьте /addplayer 412196175 Имя игрока")
+                return
+            if len(parts) != 2 or not re.fullmatch(r"[0-9]{1,10}", parts[0]):
+                await self.reply("Укажите 32-битный Steam Account ID и имя через пробел.")
+                return
+            account = int(parts[0])
+            name = parts[1]
+            if not 0 < account < 2**32 or len(name) > 64 or not name.isprintable():
+                await self.reply("Нужен корректный Steam Account ID и имя до 64 символов.")
+                return
+            if account in self.monitor.players:
+                await self.reply(f"Аккаунт {account} уже отслеживается.")
+                return
+            with self.monitor.db:
+                self.monitor.db.execute("INSERT INTO admin_players VALUES (?, ?)", (account, name))
+            self.monitor.players[account] = name
+            await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос запомнит последний матч.")
+
+    async def poll(self):
+        offset = 0
+        while True:
+            try:
+                updates = await self.telegram.request(
+                    "getUpdates", json={"offset": offset, "timeout": 15, "allowed_updates": ["message"]}
+                )
+                for update in updates:
+                    try:
+                        await self.handle(update)
+                    except ApiError as exc:
+                        LOG.warning("Ответ меню администратора: %s", exc)
+                    offset = update["update_id"] + 1
+            except ApiError as exc:
+                LOG.warning("Опрос меню администратора: %s", exc)
+                await asyncio.sleep(5)
+
+
+async def poll_matches(monitor, interval):
+    LOG.info("Опрос %s аккаунтов каждые %s сек.", len(monitor.players), interval)
+    loop = asyncio.get_running_loop()
+    while True:
+        next_poll = loop.time() + interval
+        await monitor.cycle()
+        await asyncio.sleep(max(0, next_poll - loop.time()))
+
+
 async def run(settings, resend_match=None):
     with closing(open_database(settings.database)) as db:
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
@@ -430,12 +534,15 @@ async def run(settings, resend_match=None):
             if resend_match is not None:
                 await monitor.replay(resend_match)
                 return
-            LOG.info("Опрос %s аккаунтов каждые %s сек.", len(settings.players), settings.interval)
-            loop = asyncio.get_running_loop()
-            while True:
-                next_poll = loop.time() + settings.interval
-                await monitor.cycle()
-                await asyncio.sleep(max(0, next_poll - loop.time()))
+            if settings.admin_user_id is None:
+                if not monitor.players:
+                    raise ApiError("Добавьте игрока в config.toml или настройте ADMIN_USER_ID для меню")
+                await poll_matches(monitor, settings.interval)
+                return
+            menu = AdminMenu(monitor.telegram, monitor, settings.admin_user_id, settings.interval)
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(menu.poll())
+                tasks.create_task(poll_matches(monitor, settings.interval))
 
 
 def main():
