@@ -189,7 +189,7 @@ class Stratz:
                    players {
                      account_id: steamAccountId isRadiant player_slot: playerSlot
                      party_id: partyId steamAccount { name seasonRank }
-                     hero_id: heroId gold_per_min: goldPerMinute kills deaths assists position role networth
+                     hero_id: heroId gold_per_min: goldPerMinute kills deaths assists position role roleBasic lane networth
                      item_0: item0Id item_1: item1Id item_2: item2Id
                      item_3: item3Id item_4: item4Id item_5: item5Id
                      backpack_0: backpack0Id backpack_1: backpack1Id backpack_2: backpack2Id
@@ -381,12 +381,24 @@ def player_role(player):
         "POSITION_4": "Саппорт",
         "POSITION_5": "Хард-саппорт",
     }
+    position = positions.get(player.get("position"))
+    if position:
+        return position
+
     roles = {
-        "CORE": "Кор",
-        "LIGHT_SUPPORT": "Саппорт",
-        "HARD_SUPPORT": "Хард-саппорт",
+        "CORE": 0, "LIGHT_SUPPORT": 1, "HARD_SUPPORT": 2,
+        0: 0, 1: 1, 2: 2,
     }
-    return positions.get(player.get("position")) or roles.get(player.get("role"), "Роль неизвестна")
+    role = roles.get(player.get("role"))
+    if role is None:
+        role = roles.get(player.get("roleBasic"))
+    if role == 0:
+        core_lanes = {
+            "SAFE_LANE": "Керри", "MID_LANE": "Мидер", "OFF_LANE": "Офлейнер",
+            1: "Керри", 2: "Мидер", 3: "Офлейнер",
+        }
+        return core_lanes.get(player.get("lane"), "Роль не уточнена")
+    return {1: "Саппорт", 2: "Хард-саппорт"}.get(role, "Роль неизвестна")
 
 
 def notifications(match, tracked, catalogs, *, full_party=False):

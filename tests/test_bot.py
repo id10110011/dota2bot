@@ -593,12 +593,19 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
     rendered = []
     match_id = 8526162623
     players = {1: "Данек", 2: "Никитос"}
+    role_data = [
+        {"position": "POSITION_1", "role": "CORE", "lane": "MID_LANE"},
+        {"position": "UNKNOWN", "role": "CORE", "lane": "MID_LANE"},
+        {"role": 0, "lane": 3},
+        {"position": "UNKNOWN", "role": "UNKNOWN", "roleBasic": "LIGHT_SUPPORT"},
+        {"position": "POSITION_5"},
+    ]
 
     def respond(request):
         body = json.loads(request.content)
         assert "party_id: partyId" in body["query"]
         assert "duration_seconds: durationSeconds" in body["query"]
-        assert "position role networth" in body["query"]
+        assert "position role roleBasic lane networth" in body["query"]
         assert body["variables"]["id"] == match_id
         return httpx.Response(200, json={"data": {"match": {
             "match_id": match_id, "radiant_win": True, "duration_seconds": 2254,
@@ -607,7 +614,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
                     **player(index + 1, index, party),
                     "isRadiant": True,
                     "steamAccount": {"name": f"Nick{index + 1}", "seasonRank": 34 + index},
-                    "position": f"POSITION_{index + 1}",
+                    **role_data[index],
                     "networth": 25340 + index * 500,
                 }
                 for index in range(5)
