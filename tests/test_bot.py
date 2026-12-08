@@ -25,7 +25,10 @@ def player(account, slot, party, gpm=600):
 @pytest.mark.parametrize(
     ("game_mode", "lobby_type", "label"),
     [(23, 0, "Турбо"), (22, 7, "Рейтинг"), (22, 0, "Без рейтинга"),
-     (19, 0, "Ивент"), (22, 12, "Ивент")],
+     (19, 0, "Ивент"), (22, 12, "Ивент"),
+     ("ALL_PICK_RANKED", "RANKED", "Рейтинг"), ("ALL_PICK", "UNRANKED", "Без рейтинга"),
+     ("TURBO", "UNRANKED", "Турбо"), ("THE_DIRETIDE", "UNRANKED", "Ивент"),
+     ("ALL_PICK", "EVENT", "Ивент"), ("UNKNOWN", "UNKNOWN", "Тип матча неизвестен")],
 )
 def test_match_type(game_mode, lobby_type, label):
     assert match_type({"game_mode": game_mode, "lobby_type": lobby_type}) == label
@@ -108,7 +111,7 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
         assert body["variables"]["id"] == 11
         fetches["match 11"] += 1
         return httpx.Response(200, json={"data": {"match": {
-            "match_id": 11, "radiant_win": True, "game_mode": 23, "lobby_type": 0,
+            "match_id": 11, "radiant_win": True, "game_mode": "TURBO", "lobby_type": "UNRANKED",
             "start_time": 1704060000,
             "players": [
                 {**player(1, 0, party), "isRadiant": True, "steamAccount": {"name": "Danya <mid>&"}},
@@ -353,8 +356,8 @@ def test_card_subtitle_and_player_label_with_missing_fields():
         notifications(match, {1: "Игрок"}, Catalogs({}, {}, {}))
     )
     assert not won
-    assert subtitle.startswith("Время начала неизвестно · Турбо")
-    assert "60" not in subtitle
+    assert subtitle.summary().startswith("Время начала неизвестно · Турбо")
+    assert "60" not in subtitle.summary()
     assert cards[0].name == "Alias"
     assert cards[0].display_name == "Игрок"
     assert caption == "🔻 Поражение\n🎮 Alias  <b>Игрок</b>\n🕒 Время начала неизвестно"
@@ -626,7 +629,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
 
     asyncio.run(scenario())
     [(subtitle, cards)] = rendered
-    assert "Длительность 37:34" in subtitle
+    assert subtitle.duration == "37:34"
     assert [card.role for card in cards[:5]] == [
         "Керри", "Мидер", "Офлейнер",
         "Саппорт", "Хард-саппорт",

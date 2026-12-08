@@ -31,6 +31,17 @@ RANKS = {
 
 
 @dataclass(frozen=True)
+class MatchHeader:
+    start: str
+    mode: str
+    duration: str | None
+
+    def summary(self):
+        title = f"{self.start} · {self.mode}"
+        return f"{title} · Длительность {self.duration}" if self.duration else title
+
+
+@dataclass(frozen=True)
 class PlayerCard:
     name: str
     hero: str
@@ -137,7 +148,7 @@ def draw_networth(draw, x, y, networth):
     draw.text((x + 29, y), amount, anchor="lm", font=display_font(27), fill=GPM_GOLD)
 
 
-async def render_card(client, radiant_win, subtitle, players):
+async def render_card(client, radiant_win, match_header, players):
     paths = dict.fromkeys(path for p in players for path in (p.portrait, *p.slots) if path)
     results = await asyncio.gather(*(artwork(client, path) for path in paths))
     assets = dict(zip(paths, results, strict=True))
@@ -148,8 +159,22 @@ async def render_card(client, radiant_win, subtitle, players):
     image = Image.new("RGB", (width, height), "#101426")
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, width, 8), fill=colors[0 if radiant_win else 1])
-    title, face = fit(draw, subtitle, 23, width - 72)
-    draw.text((36, 27), title, font=face, fill="#acbad5")
+    draw.text((36, 39), match_header.start, anchor="lm", font=font(21), fill=STATS_MUTED)
+    mode_color = {
+        "Рейтинг": GPM_GOLD, "Турбо": "#85e0f6", "Ивент": "#d2afff",
+        "Без рейтинга": "#b9c9ed",
+    }.get(match_header.mode, STATS_MUTED)
+    labels = [(match_header.mode, display_font(30), mode_color)]
+    if match_header.duration:
+        labels.extend([
+            ("  ·  ", font(23), STATS_MUTED),
+            (match_header.duration, display_font(29), STATS_WHITE),
+        ])
+    widths = [draw.textlength(label, font=face) for label, face, _ in labels]
+    x = (width - sum(widths)) / 2
+    for (label, face, color), label_width in zip(labels, widths, strict=True):
+        draw.text((x, 39), label, anchor="lm", font=face, fill=color)
+        x += label_width
 
     def tile(x, y, w, h, path, label=""):
         source = assets.get(path)

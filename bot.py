@@ -16,7 +16,7 @@ from pathlib import Path
 import httpx
 from dotenv import dotenv_values
 
-from cards import PlayerCard, render_card
+from cards import MatchHeader, PlayerCard, render_card
 
 LOG = logging.getLogger(__name__)
 STRATZ_URL = "https://api.stratz.com/graphql"
@@ -298,13 +298,19 @@ class Catalogs:
 
 def match_type(match):
     mode, lobby = match.get("game_mode"), match.get("lobby_type")
-    if mode == 23:
+    if mode in {23, "TURBO"}:
         return "Турбо"
-    if lobby == 12 or mode in {7, 9, 19, 24}:
+    if lobby in {12, "EVENT", "DIRE_TIDE"} or mode in {
+        7, 9, 19, 24, "EVENT", "THE_DIRETIDE", "THE_GREEVILING", "MUTATION",
+    }:
         return "Ивент"
-    if lobby in {5, 6, 7}:
+    if lobby in {5, 6, 7, "RANKED", "TEAM_MATCH", "SOLO_QUEUE"}:
         return "Рейтинг"
-    return "Без рейтинга" if lobby is not None else "Тип матча неизвестен"
+    if lobby in {"UNRANKED", "PRACTICE", "TOURNAMENT", "TUTORIAL", "COOP_VS_BOTS", "SOLO_MID", "BATTLE_CUP"}:
+        return "Без рейтинга"
+    if type(lobby) is int and 0 <= lobby <= 15:
+        return "Без рейтинга"
+    return "Тип матча неизвестен"
 
 
 def party_key(player):
@@ -407,17 +413,18 @@ def notifications(match, tracked, catalogs, *, full_party=False):
     radiant_win = match["radiant_win"]
     watched_teams = {player["player_slot"] < 128 for player in watched}
     start_label = match_start_label(match.get("start_time"))
-    subtitle = f"{start_label} · {match_type(match)}"
     duration = match.get("duration_seconds")
+    duration_label = None
     if type(duration) is int and duration > 0:
         minutes, seconds = divmod(duration, 60)
-        subtitle += f" · Длительность {minutes}:{seconds:02d}"
+        duration_label = f"{minutes}:{seconds:02d}"
+    header = MatchHeader(start_label, match_type(match), duration_label)
     if len(watched_teams) == 1:
         result = "🏆 Победа" if radiant_win in watched_teams else "🔻 Поражение"
     else:
         winner = "Radiant" if radiant_win else "Dire"
         result = f"🏆 Победа {winner}"
-    lines = [result, subtitle]
+    lines = [result, header.summary()]
     caption_lines = [result]
     budget = 390 // len(watched)
     for player in watched:
@@ -468,7 +475,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
             role=player_role(player),
             networth=player.get("networth"),
         ))
-    yield "match", "\n\n".join(lines), radiant_win, subtitle, cards, "\n".join(caption_lines)
+    yield "match", "\n\n".join(lines), radiant_win, header, cards, "\n".join(caption_lines)
 
 
 def open_database(path):
@@ -608,10 +615,10 @@ class Monitor:
         match = await self.dota.match(match_id)
 
         messages = []
-        for key, body, won, subtitle, players, caption in notifications(
+        for key, body, won, header, players, caption in notifications(
             match, self.players, self.catalogs, full_party=full_party
         ):
-            photo = await render_card(self.dota.client, won, subtitle, players)
+            photo = await render_card(self.dota.client, won, header, players)
             messages.append((match_id, key, body, photo, caption))
         if not messages:
             raise ApiError("В деталях STRATZ нет ни одного игрока из текущего конфига")

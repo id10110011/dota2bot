@@ -32,7 +32,7 @@ async def inspect(match_id, tracked, dota):
     if not cards:
         print("В матче нет игроков из списка мониторинга.")
     for _, _, _, subtitle, players_on_card, _ in cards:
-        print(f"{subtitle} · строк на карточке: {len(players_on_card)}")
+        print(f"{subtitle.summary()} · строк на карточке: {len(players_on_card)}")
         for player in players_on_card:
             side = "Radiant" if player.radiant else "Dire"
             party = f" · пати №{player.party_number}" if player.party_number is not None else ""
