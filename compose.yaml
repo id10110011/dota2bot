@@ -1,0 +1,17 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    stop_signal: SIGINT
+    volumes:
+      - type: bind
+        source: ./config.toml
+        target: /app/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - bot-data:/app/data
+
+volumes:
+  bot-data:
