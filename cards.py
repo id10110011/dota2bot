@@ -162,12 +162,13 @@ async def render_card(client, radiant_win, subtitle, players):
                 outline=accent if player.tracked else None, width=2,
             )
             name_limit = 220 if player.display_name else 428
-            name, face = fit(draw, player.name, 32, name_limit, player.tracked and not player.display_name)
-            draw.text((x0 + 42, top + 25), name, font=face, fill="#f3f5ff")
+            has_nickname = bool(player.display_name) or not player.tracked
+            name, face = fit(draw, player.name, 32, name_limit, bold=has_nickname)
+            draw.text((x0 + 42, top + 25), name, font=face, fill=accent if has_nickname else "#f3f5ff")
             if player.display_name:
                 name_width = draw.textlength(name, font=face)
-                display, display_face = fit(draw, player.display_name, 29, 428 - name_width - 15, True)
-                draw.text((x0 + 57 + name_width, top + 27), display, font=display_face, fill=accent)
+                display, display_face = fit(draw, player.display_name, 29, 428 - name_width - 15)
+                draw.text((x0 + 57 + name_width, top + 27), display, font=display_face, fill="#f3f5ff")
             hero, face = fit(draw, player.hero, 25, 315)
             draw.text((x0 + 42, top + 72), hero, font=face, fill="#a9b9de")
             draw.text((x0 + 42, top + 135), player.stats, font=font(32, True), fill=GPM_GOLD)
