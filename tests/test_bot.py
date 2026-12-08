@@ -290,7 +290,7 @@ def test_admin_interval_persists_and_reschedules_open_dota_poll(tmp_path):
         database = tmp_path / "bot.sqlite3"
         telegram = MockTelegram()
         with closing(open_database(database)) as db:
-            monitor = Monitor(db, None, telegram, {}, interval=300)
+            monitor = Monitor(db, None, telegram, {}, interval=240)
             admin = AdminMenu(telegram, monitor, 123)
 
             async def command(text, sender=123):
@@ -300,13 +300,18 @@ def test_admin_interval_persists_and_reschedules_open_dota_poll(tmp_path):
                     "text": text,
                 }})
 
+            await command("/interval 600")
+            assert monitor.interval == 600
+            await command("/interval 601")
+            assert monitor.interval == 600
+            replies.clear()
             started = asyncio.get_running_loop().time() - 200
             waiting = asyncio.create_task(monitor.wait_for_next_poll(started))
             await asyncio.sleep(0)
             await command("/interval 180", sender=456)
             assert not replies
             await command("/interval 179")
-            assert monitor.interval == 300
+            assert monitor.interval == 600
             assert not waiting.done()
             await command("/interval 180")
             await asyncio.wait_for(waiting, timeout=1)

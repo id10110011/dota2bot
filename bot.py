@@ -21,7 +21,7 @@ LOG = logging.getLogger(__name__)
 OPENDOTA = "https://api.opendota.com/api"
 PAGE_SIZE = 50
 MIN_POLL_SECONDS = 180
-MAX_POLL_SECONDS = 300
+MAX_POLL_SECONDS = 600
 ITEM_SLOTS = (
     *(f"item_{slot}" for slot in range(6)),
     *(f"backpack_{slot}" for slot in range(3)),
@@ -59,7 +59,7 @@ class Settings:
             players[account_id] = name
         interval = config.get("poll_seconds", 240)
         if type(interval) is not int or not MIN_POLL_SECONDS <= interval <= MAX_POLL_SECONDS:
-            raise ValueError("poll_seconds должен быть от 180 до 300")
+            raise ValueError(f"poll_seconds должен быть от {MIN_POLL_SECONDS} до {MAX_POLL_SECONDS}")
 
         local_env = dotenv_values(
             path.with_name(".env"), encoding="utf-8-sig", interpolate=False
