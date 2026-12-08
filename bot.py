@@ -10,6 +10,7 @@ import tomllib
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -22,6 +23,7 @@ OPENDOTA = "https://api.opendota.com/api"
 PAGE_SIZE = 50
 MIN_POLL_SECONDS = 180
 MAX_POLL_SECONDS = 600
+MATCH_TIMEZONE = timezone(timedelta(hours=3))
 ITEM_SLOTS = (
     *(f"item_{slot}" for slot in range(6)),
     *(f"backpack_{slot}" for slot in range(3)),
@@ -153,12 +155,12 @@ class Telegram:
         self.url = f"https://api.telegram.org/bot{token}"
         self.chat_id = chat_id
 
-    async def send(self, message, photo=None):
+    async def send(self, message, photo=None, caption=None):
         if photo is not None:
             try:
                 await self.request(
                     "sendPhoto",
-                    data={"chat_id": str(self.chat_id), "caption": message[:500]},
+                    data={"chat_id": str(self.chat_id), "caption": caption if caption is not None else message[:500]},
                     files={"photo": ("match.png", photo, "image/png")},
                 )
                 return "карточка"
@@ -217,6 +219,31 @@ def party_key(player):
     return None
 
 
+def match_start_label(start_time):
+    if type(start_time) is int and start_time > 0:
+        try:
+            started = datetime.fromtimestamp(start_time, MATCH_TIMEZONE)
+            return started.strftime("%d.%m.%Y %H:%M") + " (UTC+3)"
+        except (OverflowError, OSError, ValueError):
+            pass
+    return "Время начала неизвестно"
+
+
+def player_label(name, player):
+    for field in ("personaname", "name"):
+        value = player.get(field)
+        if isinstance(value, str):
+            nickname = " ".join(value.split())
+            nickname = "".join(char for char in nickname if char.isprintable())
+            if nickname:
+                if nickname.casefold() == name.casefold():
+                    return name
+                if len(nickname) > 48:
+                    nickname = nickname[:47] + "…"
+                return f"{name} ({nickname})"
+    return name
+
+
 def notifications(match, tracked, catalogs):
     players = match.get("players")
     if (
@@ -238,6 +265,7 @@ def notifications(match, tracked, catalogs):
         party = party_key(player)
         groups[party if party is not None else (account,)].append(player)
 
+    start_label = match_start_label(match.get("start_time"))
     for group in groups.values():
         group.sort(key=lambda player: player["account_id"])
         leader = group[0]
@@ -254,19 +282,20 @@ def notifications(match, tracked, catalogs):
         else:
             party_label = "Состав пати неизвестен"
         won = (leader["player_slot"] < 128) == match["radiant_win"]
-        names = ", ".join(tracked[p["account_id"]] for p in group)
-        lines = [
-            f"{names} — {'победа' if won else 'поражение'}",
-            f"{match_type(match)} · {party_label} · Матч #{match['match_id']}",
-        ]
+        labels = [player_label(tracked[p["account_id"]], p) for p in group]
+        names = ", ".join(labels)
+        result = "Победа" if won else "Поражение"
+        caption_names = names if len(names) <= 440 else names[:439] + "…"
+        caption = f"{'🏆' if won else '🔻'} {result}\n{caption_names}\n🕒 {start_label}"
+        subtitle = f"{start_label} · {match_type(match)} · {party_label}"
+        lines = [f"{names} — {result.lower()}", subtitle]
         cards = []
-        for player in group:
+        for player, name in zip(group, labels, strict=True):
             items = [
                 catalogs.item_name(player[slot]) for slot in ITEM_SLOTS if player.get(slot)
             ]
             gpm = player.get("gold_per_min")
             stats = f"{gpm} GPM" if gpm is not None else "GPM неизвестен"
-            name = tracked[player["account_id"]]
             hero = catalogs.hero_name(player.get("hero_id"))
             kda = " / ".join(
                 str(player[field]) if player.get(field) is not None else "–"
@@ -281,7 +310,7 @@ def notifications(match, tracked, catalogs):
             lines.append(f"{name} — {hero} · {stats}\nПредметы: {item_list}")
         key = ",".join(str(p["account_id"]) for p in group)
         body = "\n\n".join(lines)
-        yield key, body, won, lines[1], cards
+        yield key, body, won, subtitle, cards, caption
 
 
 def open_database(path):
@@ -310,12 +339,16 @@ def open_database(path):
             group_key TEXT NOT NULL,
             body TEXT NOT NULL,
             photo BLOB,
+            caption TEXT,
             sent INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (match_id, group_key)
         );
     """)
-    if not any(column[1] == "photo" for column in db.execute("PRAGMA table_info(outbox)")):
+    columns = {column[1] for column in db.execute("PRAGMA table_info(outbox)")}
+    if "photo" not in columns:
         db.execute("ALTER TABLE outbox ADD COLUMN photo BLOB")
+    if "caption" not in columns:
+        db.execute("ALTER TABLE outbox ADD COLUMN caption TEXT")
     return db
 
 
@@ -381,18 +414,19 @@ class Monitor:
         if not isinstance(match, dict) or match.get("match_id") != match_id:
             raise ApiError("OpenDota: неожиданный идентификатор матча")
         messages = []
-        for key, body, won, subtitle, players in notifications(
+        for key, body, won, subtitle, players, caption in notifications(
             match, self.players, self.catalogs
         ):
             photo = await render_card(self.dota.client, won, subtitle, players)
-            messages.append((match_id, key, body, photo))
+            messages.append((match_id, key, body, photo, caption))
         if not messages:
             raise ApiError("В деталях OpenDota нет ни одного игрока из текущего конфига")
         with self.db:
             if replay:
                 self.db.execute("DELETE FROM outbox WHERE match_id = ?", (match_id,))
             self.db.executemany(
-                "INSERT OR IGNORE INTO outbox (match_id, group_key, body, photo) VALUES (?, ?, ?, ?)",
+                """INSERT OR IGNORE INTO outbox (match_id, group_key, body, photo, caption)
+                   VALUES (?, ?, ?, ?, ?)""",
                 messages,
             )
             self.db.execute(
@@ -432,16 +466,16 @@ class Monitor:
             raise ApiError("Отправка не завершена. Сообщение осталось в очереди")
 
     async def deliver(self, only_match=None):
-        query = "SELECT match_id, group_key, body, photo FROM outbox WHERE sent = 0"
+        query = "SELECT match_id, group_key, body, photo, caption FROM outbox WHERE sent = 0"
         params = ()
         if only_match is not None:
             query += " AND match_id = ?"
             params = (only_match,)
         outbox = self.db.execute(query + " ORDER BY match_id, group_key", params).fetchall()
         delivered = True
-        for match_id, key, body, photo in outbox:
+        for match_id, key, body, photo, caption in outbox:
             try:
-                kind = await self.telegram.send(body, photo)
+                kind = await self.telegram.send(body, photo, caption)
             except ApiError as exc:
                 LOG.warning("Отправка матча %s: %s", match_id, exc)
                 delivered = False

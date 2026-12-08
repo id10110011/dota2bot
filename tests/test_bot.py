@@ -102,7 +102,11 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
         fetches[path] += 1
         return httpx.Response(200, json={
             "match_id": 11, "radiant_win": True, "game_mode": 23, "lobby_type": 0,
-            "players": [player(1, 0, 7), player(2, 1, 7, 450), player(3, 2, 7)],
+            "start_time": 1704060000,
+            "players": [
+                {**player(1, 0, 7), "personaname": "Danya"},
+                player(2, 1, 7, 450), player(3, 2, 7),
+            ],
         })
 
     async def scenario():
@@ -124,8 +128,9 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
                     db.execute("INSERT INTO discoveries VALUES (11, 99)")
                 match_ids.insert(0, 11)
                 await monitor.cycle()
-                sent, card = db.execute("SELECT sent, photo FROM outbox").fetchone()
+                sent, card, caption = db.execute("SELECT sent, photo, caption FROM outbox").fetchone()
                 assert sent == 0
+                assert caption == "🏆 Победа\nДанек (Danya), Саша\n🕒 01.01.2024 01:00 (UTC+3)"
                 with Image.open(io.BytesIO(card)) as rendered:
                     assert rendered.height > rendered.width / 2
                     assert rendered.getpixel((550, 170)) == (19, 92, 181)
@@ -156,9 +161,11 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
     for call in telegram_calls:
         assert b'filename="match.png"' in call
         assert b"\x89PNG\r\n\x1a\n" in call
-    message = telegram_calls[1].decode(errors="replace")
-    for part in ("Данек, Саша — победа", "Пати: 3 чел.", "Турбо", "600 GPM", "450 GPM", "Blink Dagger"):
-        assert part in message
+    for call in telegram_calls:
+        message = call.decode(errors="replace")
+        assert "🏆 Победа\nДанек (Danya), Саша\n🕒 01.01.2024 01:00 (UTC+3)" in message
+        for unwanted in ("Турбо", "GPM", "Blink Dagger", "Матч #11"):
+            assert unwanted not in message
 
 
 def test_settings_read_windows_dotenv_and_respect_environment(tmp_path, monkeypatch):
@@ -187,8 +194,8 @@ def test_existing_text_outbox_is_preserved(tmp_path):
         )""")
         db.execute("INSERT INTO outbox VALUES (123, '1', 'old notification', 0)")
     with closing(open_database(path)) as db:
-        assert db.execute("SELECT body, sent, photo FROM outbox").fetchone() == (
-            "old notification", 0, None,
+        assert db.execute("SELECT body, sent, photo, caption FROM outbox").fetchone() == (
+            "old notification", 0, None, None,
         )
 
 
@@ -321,3 +328,20 @@ def test_admin_interval_persists_and_reschedules_open_dota_poll(tmp_path):
             assert Monitor(db, None, telegram, {}, interval=240).interval == 180
 
     asyncio.run(scenario())
+
+
+
+def test_card_subtitle_and_player_label_with_missing_open_dota_fields():
+    match = {
+        "match_id": 60, "radiant_win": False, "game_mode": 23, "lobby_type": 0,
+        "players": [{**player(1, 0, None), "personaname": " ", "name": "Alias"}],
+    }
+    _, body, won, subtitle, cards, caption = next(
+        notifications(match, {1: "Игрок"}, Catalogs({}, {}, {}))
+    )
+    assert not won
+    assert subtitle.startswith("Время начала неизвестно · Турбо")
+    assert "60" not in subtitle
+    assert cards[0].name == "Игрок (Alias)"
+    assert caption == "🔻 Поражение\nИгрок (Alias)\n🕒 Время начала неизвестно"
+    assert "600 GPM" in body
