@@ -1,4 +1,4 @@
-"""Render match cards from OpenDota's hero and inventory assets."""
+"""Render match cards from hero and inventory assets."""
 
 import asyncio
 import io

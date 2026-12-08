@@ -1,3 +1,4 @@
+import json
 import asyncio
 import io
 import sqlite3
@@ -9,7 +10,7 @@ import pytest
 from PIL import Image
 
 from bot import (
-    PAGE_SIZE, Catalogs, Monitor, OpenDota, Telegram, match_type, notifications,
+    PAGE_SIZE, Catalogs, Monitor, Stratz, Telegram, match_type, notifications,
     open_database,
 )
 
@@ -50,27 +51,30 @@ def test_combines_teammates_even_if_party_unknown_and_separates_opposing_teams()
 
 def test_pagination_fetches_every_new_match():
     ids = list(range(2 * PAGE_SIZE + 10, 0, -1))
-    offsets = []
+    cursors = []
 
     def respond(request):
-        params = request.url.params
-        assert params["significant"] == "0"
-        assert params["sort"] == "match_id"
-        offset, limit = int(params["offset"]), int(params["limit"])
-        offsets.append(offset)
-        return httpx.Response(200, json=[
-            {"match_id": match_id} for match_id in ids[offset:offset + limit]
-        ])
+        assert request.url.host == "api.stratz.com"
+        assert request.headers["Authorization"] == "Bearer test-stratz-token"
+        body = json.loads(request.content)
+        assert body["variables"]["id"] == 1
+        page = body["variables"]["page"]
+        before = page.get("before")
+        cursors.append(before)
+        batch = [i for i in ids if before is None or i < before][:page["take"]]
+        return httpx.Response(200, json={"data": {"player": {"matches": [
+            {"id": match_id} for match_id in batch
+        ]}}})
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            assert await OpenDota(client).history(1, 3) == ids[:-3]
+            assert await Stratz(client, "test-stratz-token").history(1, 3) == ids[:-3]
 
     asyncio.run(scenario())
-    assert offsets == [0, PAGE_SIZE, 2 * PAGE_SIZE]
+    assert cursors == [None, ids[PAGE_SIZE - 1], ids[2 * PAGE_SIZE - 1]]
 
 
-@pytest.mark.parametrize("party", [7, None])
+@pytest.mark.parametrize("party", [0, None])
 def test_group_notification_survives_telegram_failure_and_restart(tmp_path, party):
     match_ids = [10]
     fetches = Counter()
@@ -78,9 +82,8 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
     photo = io.BytesIO()
     Image.new("RGB", (240, 120), "#135cb5").save(photo, "PNG")
     catalogs = {
-        "heroes": {"1": {"localized_name": "Anti-Mage", "img": "/apps/dota2/images/hero.png"}},
-        "item_ids": {"1": "blink"},
-        "items": {"blink": {"dname": "Blink Dagger", "img": "/apps/dota2/images/blink.png"}},
+        "heroes": [{"id": 1, "name": "npc_dota_hero_antimage", "displayName": "Anti-Mage"}],
+        "items": [{"id": 1, "name": "item_blink", "displayName": "Blink Dagger"}],
     }
 
     def respond(request):
@@ -93,28 +96,33 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
             if len(telegram_calls) == 1:
                 return httpx.Response(503)
             return httpx.Response(200, json={"ok": True})
-        if path.endswith("/matches"):
-            return httpx.Response(200, json=[
-                {"match_id": i} for i in match_ids[:int(request.url.params["limit"])]
-            ])
-        if "/constants/" in path:
-            return httpx.Response(200, json=catalogs[path.rsplit("/", 1)[1]])
-        assert path == "/api/matches/11"
-        fetches[path] += 1
-        return httpx.Response(200, json={
+        body = json.loads(request.content)
+        if "PlayerMatches" in body["query"]:
+            take = body["variables"]["page"]["take"]
+            return httpx.Response(200, json={"data": {"player": {"matches": [
+                {"id": match_id} for match_id in match_ids[:take]
+            ]}}})
+        if "GameCatalogs" in body["query"]:
+            return httpx.Response(200, json={"data": {"constants": catalogs}})
+        assert "MatchDetails" in body["query"]
+        assert body["variables"]["id"] == 11
+        fetches["match 11"] += 1
+        return httpx.Response(200, json={"data": {"match": {
             "match_id": 11, "radiant_win": True, "game_mode": 23, "lobby_type": 0,
             "start_time": 1704060000,
             "players": [
-                {**player(1, 0, party), "personaname": "Danya <mid>&"},
-                player(2, 1, party, 450), player(3, 2, party),
+                {**player(1, 0, party), "isRadiant": True, "steamAccount": {"name": "Danya <mid>&"}},
+                {**player(2, 1, party, 450), "isRadiant": True},
+                {**player(3, 2, party), "isRadiant": True},
+                {**player(4, 5, party), "isRadiant": False},
             ],
-        })
+        }}})
 
     async def scenario():
         players = {1: "Данек", 2: "Саша"}
         database = tmp_path / "bot.sqlite3"
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            dota, telegram = OpenDota(client), Telegram(client, "fake", -123)
+            dota, telegram = Stratz(client, "test-stratz-token"), Telegram(client, "fake", -123)
             with closing(open_database(database)) as db:
                 monitor = Monitor(db, dota, telegram, players)
                 await monitor.cycle()
@@ -155,8 +163,8 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
 
     asyncio.run(scenario())
     assert fetches == {
-        "/api/matches/11": 2, "/apps/dota2/images/hero.png": 2,
-        "/apps/dota2/images/blink.png": 2,
+        "match 11": 2, "/apps/dota2/images/dota_react/heroes/antimage.png": 2,
+        "/apps/dota2/images/dota_react/items/blink.png": 2,
     }
     assert len(telegram_calls) == 3
     for call in telegram_calls:
@@ -237,9 +245,9 @@ def test_admin_menu_only_allows_configured_user_and_persists_players(tmp_path):
         if request.url.path.endswith("/sendMessage"):
             replies.append(json.loads(request.content))
             return httpx.Response(200, json={"ok": True})
-        assert request.url.path.endswith("/players/456/matches")
+        assert json.loads(request.content)["variables"]["id"] == 456
         histories.append(request.url)
-        return httpx.Response(200, json=[])
+        return httpx.Response(200, json={"data": {"player": {"matches": []}}})
 
     def update(text, user=123, chat_id=123, chat_type="private"):
         return {"message": {
@@ -251,7 +259,7 @@ def test_admin_menu_only_allows_configured_user_and_persists_players(tmp_path):
     async def scenario():
         database = tmp_path / "bot.sqlite3"
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            dota, telegram = OpenDota(client), Telegram(client, "fake", -100)
+            dota, telegram = Stratz(client, "test-stratz-token"), Telegram(client, "fake", -100)
             with closing(open_database(database)) as db:
                 monitor = Monitor(db, dota, telegram, {7: "Из конфига"})
                 admin = AdminMenu(telegram, monitor, 123)
@@ -565,34 +573,31 @@ def test_card_includes_untracked_party_members_by_nickname_only():
     assert "Саша  <b>Sasha</b>" in caption
 
 
-@pytest.mark.parametrize(("history_size", "manual", "expected"), [
-    (5, False, 5), (None, True, 5), (3, False, 2),
+@pytest.mark.parametrize(("party", "manual", "expected"), [
+    (0, False, 5), (None, True, 5), (None, False, 2),
 ])
-def test_full_party_from_match_history_or_manual_confirmation(
-    tmp_path, monkeypatch, history_size, manual, expected,
-):
+def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, manual, expected):
     import bot
 
     rendered = []
-    history_calls = []
     match_id = 8526162623
     players = {1: "Данек", 2: "Никитос"}
 
     def respond(request):
-        if request.url.path == f"/api/matches/{match_id}":
-            return httpx.Response(200, json={
-                "match_id": match_id, "radiant_win": True,
-                "players": [
-                    {**player(index + 1, index, None), "personaname": f"Nick{index + 1}"}
-                    for index in range(5)
-                ] + [player(9, 128, None)],
-            })
-        assert request.url.params["project"] == "party_size"
-        history_calls.append(request.url.path)
-        return httpx.Response(200, json=[
-            {"match_id": match_id + 1, "party_size": 5},
-            {"match_id": match_id, "party_size": history_size},
-        ])
+        body = json.loads(request.content)
+        assert "party_id: partyId" in body["query"]
+        assert body["variables"]["id"] == match_id
+        return httpx.Response(200, json={"data": {"match": {
+            "match_id": match_id, "radiant_win": True,
+            "players": [
+                {
+                    **player(index + 1, index, party),
+                    "isRadiant": True,
+                    "steamAccount": {"name": f"Nick{index + 1}"},
+                }
+                for index in range(5)
+            ] + [{**player(9, 5, party), "isRadiant": False}],
+        }}})
 
     async def render(client, won, subtitle, cards):
         rendered.append((subtitle, cards))
@@ -603,7 +608,7 @@ def test_full_party_from_match_history_or_manual_confirmation(
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             with closing(open_database(tmp_path / "party.sqlite3")) as db:
-                monitor = Monitor(db, OpenDota(client), None, players)
+                monitor = Monitor(db, Stratz(client, "test-stratz-token"), None, players)
                 monitor.catalogs = Catalogs({}, {}, {})
                 await monitor.prepare(match_id, replay=manual, full_party=manual)
                 [(caption,)] = db.execute("SELECT caption FROM outbox").fetchall()
@@ -616,4 +621,3 @@ def test_full_party_from_match_history_or_manual_confirmation(
     if expected == 5:
         assert "Пати: 5 чел." in subtitle
         assert [card.name for card in cards[2:]] == ["Nick3", "Nick4", "Nick5"]
-    assert bool(history_calls) is not manual

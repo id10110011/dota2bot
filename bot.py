@@ -1,4 +1,4 @@
-"""Poll OpenDota and deliver Dota 2 match notifications to Telegram."""
+"""Poll STRATZ and deliver Dota 2 match notifications to Telegram."""
 
 import argparse
 import asyncio
@@ -20,7 +20,7 @@ from dotenv import dotenv_values
 from cards import PlayerCard, render_card
 
 LOG = logging.getLogger(__name__)
-OPENDOTA = "https://api.opendota.com/api"
+STRATZ_URL = "https://api.stratz.com/graphql"
 PAGE_SIZE = 50
 MIN_POLL_SECONDS = 180
 MAX_POLL_SECONDS = 600
@@ -52,6 +52,7 @@ class Settings:
     interval: int
     admin_user_id: int | None = None
     steam_api_key: str = ""
+    stratz_token: str = ""
 
     @classmethod
     def load(cls, path: Path):
@@ -86,8 +87,15 @@ class Settings:
         database = path.parent / config.get("database", "data/bot.sqlite3")
         steam_key = (os.environ.get("STEAM_API_KEY") or local_env.get("STEAM_API_KEY") or "").strip()
         return cls(
-            players, int(chat), token, database, interval, int(admin) if admin else None, steam_key
+            players, int(chat), token, database, interval, int(admin) if admin else None, steam_key,
+            stratz_token(path, local_env),
         )
+
+
+def stratz_token(config_path, local_env=None):
+    if local_env is None:
+        local_env = dotenv_values(config_path.with_name(".env"), encoding="utf-8-sig", interpolate=False)
+    return (os.environ.get("STRATZ_API_TOKEN") or local_env.get("STRATZ_API_TOKEN") or "").strip()
 
 
 async def json_request(client, service, method, url, **kwargs):
@@ -112,80 +120,126 @@ async def json_request(client, service, method, url, **kwargs):
         raise ApiError(f"{service}: {type(exc).__name__}") from None
 
 
-class OpenDota:
-    def __init__(self, client):
+class Stratz:
+    def __init__(self, client, token):
+        if not token:
+            raise ApiError("Укажите STRATZ_API_TOKEN в .env или переменных окружения")
         self.client = client
+        self.token = token
 
-    async def get(self, endpoint, **params):
-        return await json_request(
-            self.client, "OpenDota", "GET", f"{OPENDOTA}/{endpoint}", params=params
+    async def query(self, query, **variables):
+        payload = await json_request(
+            self.client, "STRATZ", "POST", STRATZ_URL,
+            headers={"Authorization": f"Bearer {self.token}", "User-Agent": "STRATZ_API"},
+            json={"query": query, "variables": variables},
         )
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise ApiError("STRATZ вернул ошибку GraphQL")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise ApiError("STRATZ: данные ответа недоступны")
+        return data
 
     async def history(self, account_id, checkpoint):
         found = []
         limit = 1 if checkpoint is None else PAGE_SIZE
+        pagination = {"take": limit}
         while True:
-            page = await self.get(
-                f"players/{account_id}/matches",
-                significant=0,
-                sort="match_id",
-                project="match_id",
-                limit=limit,
-                offset=len(found),
+            data = await self.query(
+                """query PlayerMatches($id: Long!, $page: PlayerMatchesRequestType!) {
+                     player(steamAccountId: $id) { matches(request: $page) { id } }
+                   }""",
+                id=account_id, page=pagination,
             )
+            player = data.get("player")
+            page = player.get("matches") if isinstance(player, dict) else None
             if not isinstance(page, list) or any(
-                not isinstance(row, dict)
-                or type(row.get("match_id")) is not int
-                or row["match_id"] <= 0
+                not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0
                 for row in page
             ):
-                raise ApiError("OpenDota: некорректный список матчей")
-            ids = [row["match_id"] for row in page]
+                raise ApiError("STRATZ: история матчей аккаунта недоступна")
+            ids = [row["id"] for row in page]
             if ids != sorted(set(ids), reverse=True) or (
                 ids and found and ids[0] >= found[-1]
             ):
-                raise ApiError("OpenDota: список матчей изменился во время чтения")
-            newer = ids if checkpoint is None else [i for i in ids if i > checkpoint]
+                raise ApiError("STRATZ: неожиданный порядок матчей в истории")
+            newer = ids if checkpoint is None else [match_id for match_id in ids if match_id > checkpoint]
             found.extend(newer)
             if checkpoint is None or len(ids) < limit or len(newer) < len(ids):
                 return found
+            pagination["before"] = ids[-1]
 
-    async def recent_party_size(self, account_id, match_id):
-        rows = await self.get(
-            f"players/{account_id}/matches", significant=0, project="party_size",
-            sort="match_id", limit=20,
+    async def match(self, match_id):
+        data = await self.query(
+            """query MatchDetails($id: Long!) {
+                 match(id: $id) {
+                   match_id: id radiant_win: didRadiantWin start_time: startDateTime
+                   game_mode: gameMode lobby_type: lobbyType
+                   players {
+                     account_id: steamAccountId isRadiant player_slot: playerSlot
+                     party_id: partyId steamAccount { name }
+                     hero_id: heroId gold_per_min: goldPerMinute kills deaths assists
+                     item_0: item0Id item_1: item1Id item_2: item2Id
+                     item_3: item3Id item_4: item4Id item_5: item5Id
+                     backpack_0: backpack0Id backpack_1: backpack1Id backpack_2: backpack2Id
+                     item_neutral: neutral0Id
+                   }
+                 }
+               }""",
+            id=match_id,
         )
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, dict) and row.get("match_id") == match_id:
-                    return row.get("party_size")
-        return None
-
-    async def enrich_party_sizes(self, match, tracked):
-        players = match.get("players")
-        if isinstance(players, list):
-            for player in players:
+        match = data.get("match")
+        if not isinstance(match, dict) or match.get("match_id") != match_id:
+            raise ApiError("STRATZ: матч недоступен")
+        if isinstance(match.get("players"), list):
+            for player in match["players"]:
                 if not isinstance(player, dict):
                     continue
-                account = player.get("account_id")
-                if account not in tracked or party_key(player) or player.get("party_size"):
-                    continue
-                try:
-                    size = await self.recent_party_size(account, match["match_id"])
-                except ApiError as exc:
-                    LOG.warning("Матч %s: не удалось уточнить размер пати: %s", match["match_id"], exc)
-                    continue
-                if type(size) is int and 1 <= size <= 5:
-                    player["party_size"] = size
-
+                profile = player.get("steamAccount")
+                if isinstance(profile, dict):
+                    player["personaname"] = profile.get("name")
+                slot, radiant = player.get("player_slot"), player.get("isRadiant")
+                if type(slot) is int and 0 <= slot <= 255 and type(radiant) is bool:
+                    player["player_slot"] = (slot & 127) + (0 if radiant else 128)
+        return match
 
     async def catalogs(self):
-        heroes, ids, items = await asyncio.gather(
-            *(self.get(f"constants/{resource}") for resource in ("heroes", "item_ids", "items"))
+        data = await self.query(
+            """query GameCatalogs {
+                 constants {
+                   heroes { id name shortName displayName }
+                   items { id name shortName displayName }
+                 }
+               }"""
         )
-        if not all(isinstance(catalog, dict) and catalog for catalog in (heroes, ids, items)):
-            raise ApiError("OpenDota: справочники недоступны")
-        return Catalogs(heroes, ids, items)
+        constants = data.get("constants")
+        if not isinstance(constants, dict) or not all(
+            isinstance(constants.get(key), list) and constants[key] for key in ("heroes", "items")
+        ):
+            raise ApiError("STRATZ: справочники недоступны")
+
+        heroes, item_ids, items = {}, {}, {}
+        asset_path = "/apps/dota2/images/dota_react"
+        for hero in constants["heroes"]:
+            if not isinstance(hero, dict) or hero.get("id") is None:
+                continue
+            name = (hero.get("name") or hero.get("shortName") or "").removeprefix("npc_dota_hero_")
+            heroes[str(hero["id"])] = {
+                "localized_name": hero.get("displayName"),
+                "img": f"{asset_path}/heroes/{name}.png" if re.fullmatch(r"[a-z0-9_]+", name) else None,
+            }
+        for item in constants["items"]:
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            name = (item.get("name") or item.get("shortName") or "").removeprefix("item_")
+            if not name:
+                continue
+            item_ids[str(item["id"])] = name
+            items[name] = {
+                "dname": item.get("displayName"),
+                "img": f"{asset_path}/items/{name}.png" if re.fullmatch(r"[a-z0-9_]+", name) else None,
+            }
+        return Catalogs(heroes, item_ids, items)
 
 
 class Telegram:
@@ -256,7 +310,7 @@ def match_type(match):
 def party_key(player):
     slot = player.get("player_slot")
     party = player.get("party_id")
-    if type(party) is int and party > 0 and type(slot) is int:
+    if type(party) is int and party >= 0 and type(slot) is int:
         return slot >= 128, party
     return None
 
@@ -293,34 +347,26 @@ def notifications(match, tracked, catalogs, *, full_party=False):
         or any(not isinstance(player, dict) for player in players)
         or type(match.get("radiant_win")) is not bool
     ):
-        raise ApiError("OpenDota: детали матча ещё неполные")
+        raise ApiError("STRATZ: детали матча ещё неполные")
 
-    rosters = defaultdict(list)
-    for player in players:
-        slot = player.get("player_slot")
-        if type(slot) is int and 0 <= slot <= 255:
-            rosters[slot < 128].append(player)
-    complete_teams = {
-        side for side, roster in rosters.items()
-        if len(roster) == len({player["player_slot"] for player in roster}) == 5
-    }
-    full_teams = {
-        side for side in complete_teams
-        if any(player.get("party_size") == 5 for player in rosters[side])
-    }
+    full_team = None
     if full_party:
-        tracked_teams = {
-            side for side, roster in rosters.items()
-            if any(player.get("account_id") in tracked for player in roster)
-        }
-        if len(tracked_teams) != 1 or not tracked_teams.issubset(complete_teams):
+        tracked_slots = [player.get("player_slot") for player in players if player.get("account_id") in tracked]
+        tracked_teams = {slot < 128 for slot in tracked_slots if type(slot) is int and 0 <= slot <= 255}
+        if len(tracked_teams) != 1:
             raise ApiError("Для --full-party нужна одна полная команда с отслеживаемыми игроками")
-        full_teams.update(tracked_teams)
+        full_team = tracked_teams.pop()
+        slots = [
+            slot for player in players if type(slot := player.get("player_slot")) is int
+            and 0 <= slot <= 255 and (slot < 128) == full_team
+        ]
+        if len(slots) != 5 or len(set(slots)) != 5:
+            raise ApiError("Для --full-party нужна одна полная команда с отслеживаемыми игроками")
 
     def effective_party(player):
         slot = player.get("player_slot")
-        if type(slot) is int and 0 <= slot <= 255 and (side := slot < 128) in full_teams:
-            return side, -1
+        if full_team is not None and type(slot) is int and 0 <= slot <= 255 and (slot < 128) == full_team:
+            return full_team, -1
         return party_key(player)
 
     party_members = defaultdict(list)
@@ -334,28 +380,24 @@ def notifications(match, tracked, catalogs, *, full_party=False):
             continue
         slot = player.get("player_slot")
         if type(slot) is not int or not 0 <= slot <= 255:
-            raise ApiError("OpenDota: команда игрока неизвестна")
+            raise ApiError("STRATZ: команда игрока неизвестна")
         team_players[slot < 128].append(player)
 
     start_label = match_start_label(match.get("start_time"))
     for radiant, group in team_players.items():
         group.sort(key=lambda player: player["account_id"])
         parties = [effective_party(player) for player in group]
-        party_sizes = [
-            max(len(party_members[party]), player["party_size"])
-            if type(player.get("party_size")) is int else len(party_members[party])
-            for party, player in zip(parties, group, strict=True)
-        ]
+        party_sizes = [len(party_members[party]) for party in parties]
         shared_party = parties[0] is not None and all(party == parties[0] for party in parties)
         mixed_team = len(group) > 1 and not shared_party
         if mixed_team:
             party_label = f"Отслеживается в команде: {len(group)}"
-        elif max(party_sizes) > 1:
-            party_label = f"Пати: {max(party_sizes)} чел."
-        elif max(party_sizes) == 1:
+        elif party_sizes[0] > 1:
+            party_label = f"Пати: {party_sizes[0]} чел."
+        elif parties[0] is None:
             party_label = "Соло"
         else:
-            party_label = "Состав пати неизвестен"
+            party_label = "Пати: 1 участник в данных"
         won = radiant == match["radiant_win"]
         names = [tracked[p["account_id"]] for p in group]
         nicknames = [player_nickname(name, player) for name, player in zip(names, group, strict=True)]
@@ -383,8 +425,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
             for member in members:
                 if member.get("account_id") not in tracked:
                     name = player_nickname(None, member) or "Игрок без ника"
-                    size = max(len(members), member["party_size"]) if type(member.get("party_size")) is int else len(members)
-                    rows.append((member, name, None, size))
+                    rows.append((member, name, None, len(members)))
 
         cards = []
         for player, name, nickname, party_size in rows:
@@ -552,11 +593,7 @@ class Monitor:
 
     async def prepare(self, match_id, *, replay=False, full_party=False):
         LOG.info("Матч %s: загружаю детали и собираю карточку", match_id)
-        match = await self.dota.get(f"matches/{match_id}")
-        if not isinstance(match, dict) or match.get("match_id") != match_id:
-            raise ApiError("OpenDota: неожиданный идентификатор матча")
-        if not full_party:
-            await self.dota.enrich_party_sizes(match, self.players)
+        match = await self.dota.match(match_id)
 
         messages = []
         for key, body, won, subtitle, players, caption in notifications(
@@ -565,7 +602,7 @@ class Monitor:
             photo = await render_card(self.dota.client, won, subtitle, players)
             messages.append((match_id, key, body, photo, caption))
         if not messages:
-            raise ApiError("В деталях OpenDota нет ни одного игрока из текущего конфига")
+            raise ApiError("В деталях STRATZ нет ни одного игрока из текущего конфига")
         with self.db:
             if replay:
                 self.db.execute("DELETE FROM outbox WHERE match_id = ?", (match_id,))
@@ -591,7 +628,7 @@ class Monitor:
             "SELECT match_id FROM matches WHERE processed = 0 ORDER BY match_id"
         ).fetchall()
         if pending and self.catalogs is None:
-            LOG.info("OpenDota: загружаю справочники героев и предметов")
+            LOG.info("STRATZ: загружаю справочники героев и предметов")
             try:
                 self.catalogs = await self.dota.catalogs()
             except ApiError as exc:
@@ -789,7 +826,7 @@ class AdminMenu:
             value = arguments.strip()
             if not value:
                 await self.reply(
-                    f"Опрос истории OpenDota каждые {self.monitor.interval} сек.\n"
+                    f"Опрос истории STRATZ каждые {self.monitor.interval} сек.\n"
                     "Чтобы изменить интервал, отправьте /interval 180"
                 )
                 return
@@ -912,10 +949,12 @@ async def poll_matches(monitor):
 
 
 async def run(settings, resend_match=None, *, full_party=False):
+    if not settings.stratz_token:
+        raise ApiError("Укажите STRATZ_API_TOKEN в .env или переменных окружения")
     with closing(open_database(settings.database)) as db:
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
             monitor = Monitor(
-                db, OpenDota(client), Telegram(client, settings.token, settings.chat_id),
+                db, Stratz(client, settings.stratz_token), Telegram(client, settings.token, settings.chat_id),
                 settings.players, settings.interval,
             )
             LOG.info("Чат для уведомлений: %s", settings.chat_id)
