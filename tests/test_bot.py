@@ -563,3 +563,57 @@ def test_card_includes_untracked_party_members_by_nickname_only():
     assert "Guest" not in body
     assert "Данек  <b>Danya</b>" in caption
     assert "Саша  <b>Sasha</b>" in caption
+
+
+@pytest.mark.parametrize(("history_size", "manual", "expected"), [
+    (5, False, 5), (None, True, 5), (3, False, 2),
+])
+def test_full_party_from_match_history_or_manual_confirmation(
+    tmp_path, monkeypatch, history_size, manual, expected,
+):
+    import bot
+
+    rendered = []
+    history_calls = []
+    match_id = 8526162623
+    players = {1: "Данек", 2: "Никитос"}
+
+    def respond(request):
+        if request.url.path == f"/api/matches/{match_id}":
+            return httpx.Response(200, json={
+                "match_id": match_id, "radiant_win": True,
+                "players": [
+                    {**player(index + 1, index, None), "personaname": f"Nick{index + 1}"}
+                    for index in range(5)
+                ] + [player(9, 128, None)],
+            })
+        assert request.url.params["project"] == "party_size"
+        history_calls.append(request.url.path)
+        return httpx.Response(200, json=[
+            {"match_id": match_id + 1, "party_size": 5},
+            {"match_id": match_id, "party_size": history_size},
+        ])
+
+    async def render(client, won, subtitle, cards):
+        rendered.append((subtitle, cards))
+        return b"photo"
+
+    monkeypatch.setattr(bot, "render_card", render)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with closing(open_database(tmp_path / "party.sqlite3")) as db:
+                monitor = Monitor(db, OpenDota(client), None, players)
+                monitor.catalogs = Catalogs({}, {}, {})
+                await monitor.prepare(match_id, replay=manual, full_party=manual)
+                [(caption,)] = db.execute("SELECT caption FROM outbox").fetchall()
+                assert "Данек" in caption and "Никитос" in caption
+                assert "Nick3" not in caption
+
+    asyncio.run(scenario())
+    [(subtitle, cards)] = rendered
+    assert len(cards) == expected
+    if expected == 5:
+        assert "Пати: 5 чел." in subtitle
+        assert [card.name for card in cards[2:]] == ["Nick3", "Nick4", "Nick5"]
+    assert bool(history_calls) is not manual

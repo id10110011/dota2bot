@@ -150,6 +150,17 @@ class OpenDota:
             if checkpoint is None or len(ids) < limit or len(newer) < len(ids):
                 return found
 
+    async def recent_party_size(self, account_id, match_id):
+        rows = await self.get(
+            f"players/{account_id}/matches", significant=0, project="party_size",
+            sort="match_id", limit=20,
+        )
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and row.get("match_id") == match_id:
+                    return row.get("party_size")
+        return None
+
     async def catalogs(self):
         heroes, ids, items = await asyncio.gather(
             *(self.get(f"constants/{resource}") for resource in ("heroes", "item_ids", "items"))
@@ -257,7 +268,7 @@ def player_nickname(name, player):
     return None
 
 
-def notifications(match, tracked, catalogs):
+def notifications(match, tracked, catalogs, *, full_party=False):
     players = match.get("players")
     if (
         not isinstance(players, list)
@@ -266,10 +277,38 @@ def notifications(match, tracked, catalogs):
     ):
         raise ApiError("OpenDota: детали матча ещё неполные")
 
+    rosters = defaultdict(list)
+    for player in players:
+        slot = player.get("player_slot")
+        if type(slot) is int and 0 <= slot <= 255:
+            rosters[slot < 128].append(player)
+    complete_teams = {
+        side for side, roster in rosters.items()
+        if len(roster) == len({player["player_slot"] for player in roster}) == 5
+    }
+    full_teams = {
+        side for side in complete_teams
+        if any(player.get("party_size") == 5 for player in rosters[side])
+    }
+    if full_party:
+        tracked_teams = {
+            side for side, roster in rosters.items()
+            if any(player.get("account_id") in tracked for player in roster)
+        }
+        if len(tracked_teams) != 1 or not tracked_teams.issubset(complete_teams):
+            raise ApiError("Для --full-party нужна одна полная команда с отслеживаемыми игроками")
+        full_teams.update(tracked_teams)
+
+    def effective_party(player):
+        slot = player.get("player_slot")
+        if type(slot) is int and 0 <= slot <= 255 and (side := slot < 128) in full_teams:
+            return side, -1
+        return party_key(player)
+
     party_members = defaultdict(list)
     team_players = defaultdict(list)
     for player in players:
-        party = party_key(player)
+        party = effective_party(player)
         if party is not None:
             party_members[party].append(player)
         account = player.get("account_id")
@@ -283,7 +322,7 @@ def notifications(match, tracked, catalogs):
     start_label = match_start_label(match.get("start_time"))
     for radiant, group in team_players.items():
         group.sort(key=lambda player: player["account_id"])
-        parties = [party_key(player) for player in group]
+        parties = [effective_party(player) for player in group]
         party_sizes = [
             max(len(party_members[party]), player["party_size"])
             if type(player.get("party_size")) is int else len(party_members[party])
@@ -489,14 +528,30 @@ class Monitor:
                 account, len(found), queued, max(found),
             )
 
-    async def prepare(self, match_id, *, replay=False):
+    async def prepare(self, match_id, *, replay=False, full_party=False):
         LOG.info("Матч %s: загружаю детали и собираю карточку", match_id)
         match = await self.dota.get(f"matches/{match_id}")
         if not isinstance(match, dict) or match.get("match_id") != match_id:
             raise ApiError("OpenDota: неожиданный идентификатор матча")
+        players = match.get("players")
+        if not full_party and isinstance(players, list):
+            for player in players:
+                if not isinstance(player, dict):
+                    continue
+                account = player.get("account_id")
+                if account not in self.players or party_key(player) or player.get("party_size"):
+                    continue
+                try:
+                    size = await self.dota.recent_party_size(account, match_id)
+                except ApiError as exc:
+                    LOG.warning("Матч %s: не удалось уточнить размер пати: %s", match_id, exc)
+                    continue
+                if type(size) is int and 1 <= size <= 5:
+                    player["party_size"] = size
+
         messages = []
         for key, body, won, subtitle, players, caption in notifications(
-            match, self.players, self.catalogs
+            match, self.players, self.catalogs, full_party=full_party
         ):
             photo = await render_card(self.dota.client, won, subtitle, players)
             messages.append((match_id, key, body, photo, caption))
@@ -541,9 +596,9 @@ class Monitor:
 
         await self.deliver()
 
-    async def replay(self, match_id):
+    async def replay(self, match_id, *, full_party=False):
         self.catalogs = await self.dota.catalogs()
-        await self.prepare(match_id, replay=True)
+        await self.prepare(match_id, replay=True, full_party=full_party)
         if not await self.deliver(match_id):
             raise ApiError("Отправка не завершена. Сообщение осталось в очереди")
 
@@ -847,7 +902,7 @@ async def poll_matches(monitor):
         await monitor.wait_for_next_poll(started)
 
 
-async def run(settings, resend_match=None):
+async def run(settings, resend_match=None, *, full_party=False):
     with closing(open_database(settings.database)) as db:
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
             monitor = Monitor(
@@ -856,7 +911,7 @@ async def run(settings, resend_match=None):
             )
             LOG.info("Чат для уведомлений: %s", settings.chat_id)
             if resend_match is not None:
-                await monitor.replay(resend_match)
+                await monitor.replay(resend_match, full_party=full_party)
                 return
             if settings.admin_user_id is None and not monitor.players:
                 raise ApiError("Добавьте игрока в config.toml или настройте ADMIN_USER_ID для меню")
@@ -877,7 +932,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config.toml"))
     parser.add_argument("--resend-match", type=int, help="Собрать и отправить карточку матча по ID")
+    parser.add_argument("--full-party", action="store_true", help="Подтвердить, что вся команда была одной пати")
     args = parser.parse_args()
+    if args.full_party and args.resend_match is None:
+        parser.error("--full-party используется вместе с --resend-match")
     if args.resend_match is not None and not 0 < args.resend_match < 2**63:
         parser.error("--resend-match должен содержать положительный ID матча")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -887,7 +945,7 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.exit(2, f"Ошибка конфигурации: {exc}\n")
     try:
-        asyncio.run(run(settings, args.resend_match))
+        asyncio.run(run(settings, args.resend_match, full_party=args.full_party))
     except ApiError as exc:
         parser.exit(1, f"{exc}\n")
     except KeyboardInterrupt:
