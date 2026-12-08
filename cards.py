@@ -110,7 +110,7 @@ def rank_medal(rank):
     if box is None:
         return None
     medal = medal.crop(box)
-    medal.thumbnail((112, 106), Image.Resampling.LANCZOS)
+    medal.thumbnail((126, 118), Image.Resampling.LANCZOS)
     return medal
 
 
@@ -165,20 +165,22 @@ async def render_card(client, radiant_win, subtitle, players):
             name_limit = 220 if player.display_name else 428
             has_nickname = bool(player.display_name) or not player.tracked
             name, face = fit(draw, player.name, 32, name_limit, bold=has_nickname)
-            draw.text((x0 + 42, top + 25), name, font=face, fill=accent if has_nickname else "#f3f5ff")
+            draw.text((x0 + 42, top + 36), name, anchor="lm", font=face,
+                      fill=accent if has_nickname else "#f3f5ff")
             if player.display_name:
                 name_width = draw.textlength(name, font=face)
                 display, display_face = fit(draw, player.display_name, 29, 428 - name_width - 15)
-                draw.text((x0 + 57 + name_width, top + 27), display, font=display_face, fill="#f3f5ff")
+                draw.text((x0 + 57 + name_width, top + 36), display, anchor="lm",
+                          font=display_face, fill="#f3f5ff")
             hero, face = fit(draw, player.hero, 25, 315)
-            draw.text((x0 + 42, top + 72), hero, font=face, fill="#a9b9de")
+            draw.text((x0 + 42, top + 84), hero, anchor="lm", font=face, fill="#a9b9de")
             if player.role:
                 role, role_face = fit(draw, player.role, 19, 315)
-                draw.text((x0 + 42, top + 103), role, font=role_face, fill="#a9b9de")
-            draw.text((x0 + 42, top + 135), player.stats, font=font(32, True), fill=GPM_GOLD)
-            draw.text((x0 + 42, top + 187), player.kda, font=font(23), fill="#f3f5ff")
+                draw.text((x0 + 42, top + 130), role, anchor="lm", font=role_face, fill="#a9b9de")
+            draw.text((x0 + 42, top + 180), player.stats, anchor="lm", font=font(32, True), fill=GPM_GOLD)
+            draw.text((x0 + 42, top + 231), player.kda, anchor="lm", font=font(23), fill="#f3f5ff")
             marker_bottom = top + 250
-            medal_center = x0 + 430
+            medal_center = x0 + 420
             medal = rank_medal(player.season_rank)
             if medal is not None:
                 image.paste(medal, (medal_center - medal.width // 2, marker_bottom - medal.height), medal)
