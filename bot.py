@@ -395,10 +395,10 @@ class Monitor:
 
         with self.db:
             if checkpoint is not None:
-                self.db.executemany(
+                queued = self.db.executemany(
                     "INSERT OR IGNORE INTO matches (match_id) VALUES (?)",
                     ((match_id,) for match_id in found),
-                )
+                ).rowcount
             self.db.execute(
                 """INSERT INTO checkpoints VALUES (?, ?)
                    ON CONFLICT(account_id) DO UPDATE SET match_id = excluded.match_id""",
@@ -407,9 +407,13 @@ class Monitor:
         if checkpoint is None:
             LOG.info("Аккаунт %s: начальная отметка %s", account, max(found, default=0))
         else:
-            LOG.info("Аккаунт %s: найдено новых матчей: %s", account, len(found))
+            LOG.info(
+                "Аккаунт %s: найдено после отметки: %s, добавлено в очередь: %s, последний ID: %s",
+                account, len(found), queued, max(found),
+            )
 
     async def prepare(self, match_id, *, replay=False):
+        LOG.info("Матч %s: загружаю детали и собираю карточку", match_id)
         match = await self.dota.get(f"matches/{match_id}")
         if not isinstance(match, dict) or match.get("match_id") != match_id:
             raise ApiError("OpenDota: неожиданный идентификатор матча")
@@ -446,6 +450,7 @@ class Monitor:
             "SELECT match_id FROM matches WHERE processed = 0 ORDER BY match_id"
         ).fetchall()
         if pending and self.catalogs is None:
+            LOG.info("OpenDota: загружаю справочники героев и предметов")
             try:
                 self.catalogs = await self.dota.catalogs()
             except ApiError as exc:
@@ -474,6 +479,7 @@ class Monitor:
         outbox = self.db.execute(query + " ORDER BY match_id, group_key", params).fetchall()
         delivered = True
         for match_id, key, body, photo, caption in outbox:
+            LOG.info("Матч %s: отправляю в чат %s", match_id, self.telegram.chat_id)
             try:
                 kind = await self.telegram.send(body, photo, caption)
             except ApiError as exc:
@@ -605,6 +611,7 @@ async def run(settings, resend_match=None):
                 db, OpenDota(client), Telegram(client, settings.token, settings.chat_id),
                 settings.players, settings.interval,
             )
+            LOG.info("Чат для уведомлений: %s", settings.chat_id)
             if resend_match is not None:
                 await monitor.replay(resend_match)
                 return
