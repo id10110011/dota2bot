@@ -348,6 +348,9 @@ def open_database(path):
             name TEXT PRIMARY KEY,
             value INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS notified_steam_sessions (
+            account_id INTEGER PRIMARY KEY
+        );
         CREATE TABLE IF NOT EXISTS removed_players (
             account_id INTEGER PRIMARY KEY
         );
@@ -571,6 +574,7 @@ class SteamStatus:
     async def refresh(self):
         accounts = tuple(self.monitor.players)
         states = {}
+        sessions = {}
         for start in range(0, len(accounts), STEAM_BATCH_SIZE):
             batch = {str(STEAM_ID_BASE + account): account for account in accounts[start:start + STEAM_BATCH_SIZE]}
             payload = await json_request(
@@ -584,15 +588,41 @@ class SteamStatus:
             for profile in profiles:
                 if not isinstance(profile, dict) or profile.get("steamid") not in batch:
                     continue
+                account = batch[profile["steamid"]]
                 game = profile.get("gameid")
                 if game is not None:
-                    label = "🎮 В Dota 2" if str(game) == "570" else "В другой игре"
+                    sessions[account] = str(game) == "570"
+                    label = "🎮 В Dota 2" if sessions[account] else "В другой игре"
                 elif profile.get("communityvisibilitystate") == 3:
                     label = "Dota 2 не отображается"
+                    if type(profile.get("personastate")) is int:
+                        sessions[account] = False
                 else:
                     label = "Статус скрыт или недоступен"
-                states[batch[profile["steamid"]]] = label
+                states[account] = label
         self.states = {account: label for account, label in states.items() if account in self.monitor.players}
+        await self.notify_sessions(sessions)
+
+    async def notify_sessions(self, sessions):
+        db = self.monitor.db
+        with db:
+            db.executemany(
+                "DELETE FROM notified_steam_sessions WHERE account_id = ?",
+                ((account,) for account, playing in sessions.items() if not playing),
+            )
+        notified = {account for (account,) in db.execute("SELECT account_id FROM notified_steam_sessions")}
+        for account, playing in sessions.items():
+            name = self.monitor.players.get(account)
+            if not playing or name is None or account in notified:
+                continue
+            try:
+                await self.monitor.telegram.send(f"🎮 {name} запустил Dota 2")
+            except ApiError as exc:
+                LOG.warning("Уведомление Steam для %s: %s", account, exc)
+                continue
+            if account in self.monitor.players:
+                with db:
+                    db.execute("INSERT OR IGNORE INTO notified_steam_sessions VALUES (?)", (account,))
 
     async def poll(self):
         loop = asyncio.get_running_loop()
@@ -697,6 +727,7 @@ class AdminMenu:
                 self.monitor.db.execute("INSERT OR IGNORE INTO removed_players VALUES (?)", (account,))
                 self.monitor.db.execute("DELETE FROM admin_players WHERE account_id = ?", (account,))
                 self.monitor.db.execute("DELETE FROM checkpoints WHERE account_id = ?", (account,))
+                self.monitor.db.execute("DELETE FROM notified_steam_sessions WHERE account_id = ?", (account,))
             name = self.monitor.players.pop(account)
             if self.steam is not None:
                 self.steam.states.pop(account, None)

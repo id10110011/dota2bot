@@ -378,6 +378,9 @@ def test_steam_status_batches_accounts_and_keeps_intervals_separate(tmp_path):
         ]}})
 
     class MockTelegram:
+        async def send(self, message):
+            assert message == "🎮 A запустил Dota 2"
+
         async def request(self, method, *, json):
             assert method == "sendMessage"
             replies.append(json["text"])
@@ -431,3 +434,58 @@ def test_steam_status_batches_accounts_and_keeps_intervals_separate(tmp_path):
     assert len(requests) == 2
     assert requests[0].url.params["steamids"] == ",".join(str(STEAM_ID_BASE + i) for i in (1, 2, 3))
     assert requests[1].url.params["steamids"] == ",".join(str(STEAM_ID_BASE + i) for i in (2, 3))
+
+
+def test_steam_group_notice_once_per_observed_session(tmp_path):
+    import json
+
+    from bot import STEAM_ID_BASE, SteamStatus
+
+    profile = {"gameid": "570"}
+    messages = []
+    fail_send = True
+
+    def respond(request):
+        nonlocal fail_send
+        if request.url.host == "api.telegram.org":
+            message = json.loads(request.content)
+            assert message == {"chat_id": -123, "text": "🎮 Данек запустил Dota 2"}
+            if fail_send:
+                fail_send = False
+                return httpx.Response(503)
+            messages.append(message)
+            return httpx.Response(200, json={"ok": True})
+        players = [{"steamid": str(STEAM_ID_BASE + 1), **profile}] if profile else []
+        return httpx.Response(200, json={"response": {"players": players}})
+
+    async def scenario():
+        nonlocal profile
+        path = tmp_path / "sessions.sqlite3"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            telegram = Telegram(client, "fake", -123)
+            with closing(open_database(path)) as db:
+                steam = SteamStatus(client, "test-key", Monitor(db, None, telegram, {1: "Данек"}))
+                await steam.refresh()
+                assert not messages
+                await steam.refresh()
+                await steam.refresh()
+                assert len(messages) == 1
+            with closing(open_database(path)) as db:
+                steam = SteamStatus(client, "test-key", Monitor(db, None, telegram, {1: "Данек"}))
+                await steam.refresh()
+                profile = {}
+                await steam.refresh()
+                profile = {"communityvisibilitystate": 1, "personastate": 1}
+                await steam.refresh()
+                profile = {"gameid": "570"}
+                await steam.refresh()
+                assert len(messages) == 1
+                profile = {"communityvisibilitystate": 3, "personastate": 1}
+                await steam.refresh()
+                assert len(messages) == 1
+                profile = {"gameid": "570"}
+                await steam.refresh()
+                await steam.refresh()
+                assert len(messages) == 2
+
+    asyncio.run(scenario())
