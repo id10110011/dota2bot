@@ -104,7 +104,7 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
             "match_id": 11, "radiant_win": True, "game_mode": 23, "lobby_type": 0,
             "start_time": 1704060000,
             "players": [
-                {**player(1, 0, 7), "personaname": "Danya"},
+                {**player(1, 0, 7), "personaname": "Danya <mid>&"},
                 player(2, 1, 7, 450), player(3, 2, 7),
             ],
         })
@@ -130,7 +130,7 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
                 await monitor.cycle()
                 sent, card, caption = db.execute("SELECT sent, photo, caption FROM outbox").fetchone()
                 assert sent == 0
-                assert caption == "🏆 Победа\nДанек (Danya), Саша\n🕒 01.01.2024 01:00 (UTC+3)"
+                assert caption == "🏆 Победа\n🎮 Данек  <b>Danya &lt;mid&gt;&amp;</b>\n🎮 Саша\n🕒 01.01.2024 01:00"
                 with Image.open(io.BytesIO(card)) as rendered:
                     assert rendered.height > rendered.width / 2
                     assert rendered.getpixel((550, 170)) == (19, 92, 181)
@@ -160,11 +160,12 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
     assert len(telegram_calls) == 3
     for call in telegram_calls:
         assert b'filename="match.png"' in call
+        assert b'name="parse_mode"\r\n\r\nHTML' in call
         assert b"\x89PNG\r\n\x1a\n" in call
     for call in telegram_calls:
         message = call.decode(errors="replace")
-        assert "🏆 Победа\nДанек (Danya), Саша\n🕒 01.01.2024 01:00 (UTC+3)" in message
-        for unwanted in ("Турбо", "GPM", "Blink Dagger", "Матч #11"):
+        assert "🏆 Победа\n🎮 Данек  <b>Danya &lt;mid&gt;&amp;</b>\n🎮 Саша\n🕒 01.01.2024 01:00" in message
+        for unwanted in ("Турбо", "GPM", "Blink Dagger", "Матч #11", "UTC+3"):
             assert unwanted not in message
 
 
@@ -342,6 +343,21 @@ def test_card_subtitle_and_player_label_with_missing_open_dota_fields():
     assert not won
     assert subtitle.startswith("Время начала неизвестно · Турбо")
     assert "60" not in subtitle
-    assert cards[0].name == "Игрок (Alias)"
-    assert caption == "🔻 Поражение\nИгрок (Alias)\n🕒 Время начала неизвестно"
+    assert cards[0].name == "Игрок"
+    assert cards[0].nickname == "Alias"
+    assert caption == "🔻 Поражение\n🎮 Игрок  <b>Alias</b>\n🕒 Время начала неизвестно"
     assert "600 GPM" in body
+
+
+
+def test_pending_plain_caption_is_escaped_once(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE outbox (
+            match_id INTEGER, group_key TEXT, body TEXT, sent INTEGER,
+            photo BLOB, caption TEXT, PRIMARY KEY (match_id, group_key)
+        )""")
+        db.execute("INSERT INTO outbox VALUES (123, '1', 'body', 0, NULL, 'A < B & C')")
+    for _ in range(2):
+        with closing(open_database(path)) as db:
+            assert db.execute("SELECT caption FROM outbox").fetchone() == ("A &lt; B &amp; C",)

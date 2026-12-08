@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
 
 import httpx
@@ -158,9 +159,12 @@ class Telegram:
     async def send(self, message, photo=None, caption=None):
         if photo is not None:
             try:
+                data = {"chat_id": str(self.chat_id), "caption": message[:500]}
+                if caption is not None:
+                    data.update(caption=caption, parse_mode="HTML")
                 await self.request(
                     "sendPhoto",
-                    data={"chat_id": str(self.chat_id), "caption": caption if caption is not None else message[:500]},
+                    data=data,
                     files={"photo": ("match.png", photo, "image/png")},
                 )
                 return "карточка"
@@ -223,13 +227,13 @@ def match_start_label(start_time):
     if type(start_time) is int and start_time > 0:
         try:
             started = datetime.fromtimestamp(start_time, MATCH_TIMEZONE)
-            return started.strftime("%d.%m.%Y %H:%M") + " (UTC+3)"
+            return started.strftime("%d.%m.%Y %H:%M")
         except (OverflowError, OSError, ValueError):
             pass
     return "Время начала неизвестно"
 
 
-def player_label(name, player):
+def player_nickname(name, player):
     for field in ("personaname", "name"):
         value = player.get(field)
         if isinstance(value, str):
@@ -237,11 +241,11 @@ def player_label(name, player):
             nickname = "".join(char for char in nickname if char.isprintable())
             if nickname:
                 if nickname.casefold() == name.casefold():
-                    return name
+                    return None
                 if len(nickname) > 48:
                     nickname = nickname[:47] + "…"
-                return f"{name} ({nickname})"
-    return name
+                return nickname
+    return None
 
 
 def notifications(match, tracked, catalogs):
@@ -282,15 +286,26 @@ def notifications(match, tracked, catalogs):
         else:
             party_label = "Состав пати неизвестен"
         won = (leader["player_slot"] < 128) == match["radiant_win"]
-        labels = [player_label(tracked[p["account_id"]], p) for p in group]
-        names = ", ".join(labels)
+        names = [tracked[p["account_id"]] for p in group]
+        nicknames = [player_nickname(name, player) for name, player in zip(names, group, strict=True)]
         result = "Победа" if won else "Поражение"
-        caption_names = names if len(names) <= 440 else names[:439] + "…"
-        caption = f"{'🏆' if won else '🔻'} {result}\n{caption_names}\n🕒 {start_label}"
+        caption_lines = [f"{'🏆' if won else '🔻'} {result}"]
+        budget = 420 // len(group)
+        for name, nickname in zip(names, nicknames, strict=True):
+            name_limit = budget * 2 // 3 if nickname else budget
+            short_name = name if len(name) <= name_limit else name[:name_limit - 1] + "…"
+            line = f"🎮 {escape(short_name, quote=False)}"
+            if nickname:
+                nick_limit = budget - len(short_name)
+                short_nick = nickname if len(nickname) <= nick_limit else nickname[:nick_limit - 1] + "…"
+                line += f"  <b>{escape(short_nick, quote=False)}</b>"
+            caption_lines.append(line)
+        caption_lines.append(f"🕒 {start_label}")
+        caption = "\n".join(caption_lines)
         subtitle = f"{start_label} · {match_type(match)} · {party_label}"
-        lines = [f"{names} — {result.lower()}", subtitle]
+        lines = [f"{', '.join(names)} — {result.lower()}", subtitle]
         cards = []
-        for player, name in zip(group, labels, strict=True):
+        for player, name, nickname in zip(group, names, nicknames, strict=True):
             items = [
                 catalogs.item_name(player[slot]) for slot in ITEM_SLOTS if player.get(slot)
             ]
@@ -305,9 +320,11 @@ def notifications(match, tracked, catalogs):
                 name, hero, catalogs.hero_art(player.get("hero_id")), stats,
                 f"K / D / A   {kda}",
                 tuple(catalogs.item_info(player.get(slot)).get("img") for slot in ITEM_SLOTS),
+                nickname=nickname,
             ))
             item_list = ", ".join(items) or "нет данных"
-            lines.append(f"{name} — {hero} · {stats}\nПредметы: {item_list}")
+            label = f"{name}  {nickname}" if nickname else name
+            lines.append(f"{label} — {hero} · {stats}\nПредметы: {item_list}")
         key = ",".join(str(p["account_id"]) for p in group)
         body = "\n\n".join(lines)
         yield key, body, won, subtitle, cards, caption
@@ -349,6 +366,15 @@ def open_database(path):
         db.execute("ALTER TABLE outbox ADD COLUMN photo BLOB")
     if "caption" not in columns:
         db.execute("ALTER TABLE outbox ADD COLUMN caption TEXT")
+    if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        # Captions queued by older versions were plain text.
+        with db:
+            db.execute("""
+                UPDATE outbox SET caption = replace(replace(replace(caption,
+                    '&', '&amp;'), '<', '&lt;'), '>', '&gt;')
+                WHERE sent = 0 AND caption IS NOT NULL
+            """)
+            db.execute("PRAGMA user_version = 1")
     return db
 
 

@@ -20,6 +20,7 @@ class PlayerCard:
     stats: str
     kda: str
     slots: tuple[str | None, ...]
+    nickname: str | None = None
 
 
 @lru_cache(maxsize=32)
@@ -86,8 +87,13 @@ async def render_card(client, won, subtitle, players):
     for index, player in enumerate(players):
         top = header + index * row
         draw.rounded_rectangle((22, top, 838, top + row - 12), radius=20, fill="#1a223a")
-        name, face = fit(draw, player.name, 32, 428, True)
+        name_limit = 250 if player.nickname else 428
+        name, face = fit(draw, player.name, 32, name_limit)
         draw.text((42, top + 25), name, font=face, fill="#f3f5ff")
+        if player.nickname:
+            name_width = draw.textlength(name, font=face)
+            nick, nick_face = fit(draw, player.nickname, 29, 428 - name_width - 15, True)
+            draw.text((57 + name_width, top + 27), nick, font=nick_face, fill=accent)
         hero, face = fit(draw, player.hero, 25, 428)
         draw.text((42, top + 72), hero, font=face, fill="#a9b9de")
         draw.text((42, top + 135), player.stats, font=font(32, True), fill=accent)
