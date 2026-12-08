@@ -185,7 +185,6 @@ class Stratz:
         data = await self.query(
             """query RecentMatches($id: Long!, $page: PlayerMatchesRequestType!) {
                  player(steamAccountId: $id) {
-                   steamAccount { seasonRank }
                    matches(request: $page) {
                      id start_time: startDateTime duration: durationSeconds
                      game_mode: gameMode lobby_type: lobbyType radiant_win: didRadiantWin
@@ -208,10 +207,7 @@ class Stratz:
         }
         if matches and not matches_by_id:
             raise ApiError("STRATZ: история матчей аккаунта недоступна")
-        profile = player.get("steamAccount")
-        rank = profile.get("seasonRank") if isinstance(profile, dict) else None
-        recent = [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
-        return recent, rank
+        return [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
 
     async def match(self, match_id):
         data = await self.query(
@@ -434,7 +430,7 @@ def player_role(player):
     return {1: "Саппорт", 2: "Хард-саппорт"}.get(role, "Роль неизвестна")
 
 
-def history_row(match, account_id, rank):
+def history_row(match, account_id):
     player = next(
         (row for row in match.get("players") or []
          if isinstance(row, dict) and row.get("account_id") == account_id),
@@ -463,7 +459,6 @@ def history_row(match, account_id, rank):
         kda=kda,
         impact=player.get("imp"),
         mode=match_type(match),
-        rank=rank,
         duration=f"{duration // 60}:{duration % 60:02d}" if type(duration) is int and duration > 0 else "—",
         start=match_start_label(match.get("start_time")),
     )
@@ -1088,9 +1083,9 @@ class AdminMenu:
                 return
             account, label = players[0]
         try:
-            matches, rank = await self.monitor.dota.recent_matches(account)
+            matches = await self.monitor.dota.recent_matches(account)
             if matches:
-                rows = [history_row(match, account, rank) for match in matches]
+                rows = [history_row(match, account) for match in matches]
                 photo = await render_history(self.monitor.dota.client, label, rows)
                 await self.telegram.request(
                     "sendPhoto", data=options, files={"photo": ("history.png", photo, "image/png")},

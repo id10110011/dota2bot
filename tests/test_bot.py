@@ -789,11 +789,10 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
         assert rows[0].duration == "40:59"
         assert rows[0].impact == 0
         assert rows[1].won is None
-        assert all(row.rank == 53 for row in rows)
         photo = await render_history(client, name, rows)
         with Image.open(io.BytesIO(photo)) as image:
             assert image.height >= 20 * 68
-            assert image.getpixel((40, 155)) == (120, 219, 195)
+            assert image.getpixel((100, 155)) == (120, 219, 195)
         return photo
 
     monkeypatch.setattr("bot.render_history", inspect_render)
@@ -804,10 +803,8 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
             payload = json.loads(request.content)
             assert payload["variables"] == {"id": 7, "page": {"take": 20}}
             assert "players(steamAccountId: $id)" in payload["query"]
-            assert "steamAccount { seasonRank }" in payload["query"]
-            return httpx.Response(200, json={
-                "data": {"player": {"matches": matches, "steamAccount": {"seasonRank": 53}}}
-            })
+            assert "seasonRank" not in payload["query"]
+            return httpx.Response(200, json={"data": {"player": {"matches": matches}}})
         if request.url.path.endswith("/heroes/weaver.png"):
             return httpx.Response(200, content=picture.getvalue())
         assert request.url.path.endswith("/sendPhoto")
@@ -871,3 +868,20 @@ def test_group_stratz_links_tracked_names_in_the_same_topic(tmp_path):
             }]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("results", "accent"), [
+    ([True, False, False], (255, 118, 138)),
+    ([True, False, None], (120, 219, 195)),
+    ([True, True, False], (120, 219, 195)),
+])
+def test_history_card_accent_uses_win_rate(results, accent):
+    from cards import HistoryRow, render_history
+
+    rows = [
+        HistoryRow("Weaver", None, "Мидер", won, "1 / 2 / 3", 0, "Рейтинг", "37:58", "13.10.2025 23:31")
+        for won in results
+    ]
+    photo = asyncio.run(render_history(None, "Данек", rows))
+    with Image.open(io.BytesIO(photo)) as image:
+        assert image.getpixel((512, 2)) == accent
