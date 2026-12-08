@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import tomllib
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -249,7 +249,7 @@ def player_nickname(name, player):
             nickname = " ".join(value.split())
             nickname = "".join(char for char in nickname if char.isprintable())
             if nickname:
-                if nickname.casefold() == name.casefold():
+                if name is not None and nickname.casefold() == name.casefold():
                     return None
                 if len(nickname) > 48:
                     nickname = nickname[:47] + "…"
@@ -266,9 +266,12 @@ def notifications(match, tracked, catalogs):
     ):
         raise ApiError("OpenDota: детали матча ещё неполные")
 
-    sizes = Counter(party for player in players if (party := party_key(player)) is not None)
+    party_members = defaultdict(list)
     team_players = defaultdict(list)
     for player in players:
+        party = party_key(player)
+        if party is not None:
+            party_members[party].append(player)
         account = player.get("account_id")
         if account not in tracked:
             continue
@@ -282,8 +285,8 @@ def notifications(match, tracked, catalogs):
         group.sort(key=lambda player: player["account_id"])
         parties = [party_key(player) for player in group]
         party_sizes = [
-            max(sizes[party], player["party_size"])
-            if type(player.get("party_size")) is int else sizes[party]
+            max(len(party_members[party]), player["party_size"])
+            if type(player.get("party_size")) is int else len(party_members[party])
             for party, player in zip(parties, group, strict=True)
         ]
         shared_party = parties[0] is not None and all(party == parties[0] for party in parties)
@@ -315,11 +318,19 @@ def notifications(match, tracked, catalogs):
         caption = "\n".join(caption_lines)
         subtitle = f"{start_label} · {match_type(match)} · {party_label}"
         lines = [f"{', '.join(names)} — {result.lower()}", subtitle]
+        rows = list(zip(group, names, nicknames, party_sizes, strict=True))
+        for party in dict.fromkeys(parties):
+            if party is None:
+                continue
+            members = sorted(party_members[party], key=lambda player: player["player_slot"])
+            for member in members:
+                if member.get("account_id") not in tracked:
+                    name = player_nickname(None, member) or "Игрок без ника"
+                    size = max(len(members), member["party_size"]) if type(member.get("party_size")) is int else len(members)
+                    rows.append((member, name, None, size))
+
         cards = []
-        for player, name, nickname, party_size in zip(group, names, nicknames, party_sizes, strict=True):
-            items = [
-                catalogs.item_name(player[slot]) for slot in ITEM_SLOTS if player.get(slot)
-            ]
+        for player, name, nickname, party_size in rows:
             gpm = player.get("gold_per_min")
             stats = f"{gpm} GPM" if gpm is not None else "GPM неизвестен"
             hero = catalogs.hero_name(player.get("hero_id"))
@@ -334,6 +345,11 @@ def notifications(match, tracked, catalogs):
                 tuple(catalogs.item_info(player.get(slot)).get("img") for slot in ITEM_SLOTS),
                 nickname=nickname, party_note=party_note,
             ))
+            if player.get("account_id") not in tracked:
+                continue
+            items = [
+                catalogs.item_name(player[slot]) for slot in ITEM_SLOTS if player.get(slot)
+            ]
             item_list = ", ".join(items) or "нет данных"
             label = f"{name}  {nickname}" if nickname else name
             details = f"{label} — {hero} · {stats}"

@@ -537,3 +537,29 @@ def test_group_can_request_status_but_cannot_manage_players(tmp_path):
             }] * 2
 
     asyncio.run(scenario())
+
+
+def test_card_includes_untracked_party_members_by_nickname_only():
+    match = {
+        "match_id": 60, "radiant_win": True, "game_mode": 23, "lobby_type": 0,
+        "players": [
+            {**player(1, 0, 7), "personaname": "Danya"},
+            {**player(2, 1, 7), "personaname": "Sasha"},
+            {**player(3, 2, 7), "personaname": "Guest"},
+            {**player(4, 3, None), "personaname": "Random"},
+            {**player(5, 128, 7), "personaname": "Enemy"},
+        ],
+    }
+    [(key, body, won, subtitle, cards, caption)] = notifications(
+        match, {1: "Данек", 2: "Саша"}, Catalogs({}, {}, {})
+    )
+    assert key == "1,2"
+    assert won
+    assert "Пати: 3 чел." in subtitle
+    assert [(card.name, card.nickname) for card in cards] == [
+        ("Данек", "Danya"), ("Саша", "Sasha"), ("Guest", None),
+    ]
+    assert "Guest" not in caption
+    assert "Guest" not in body
+    assert "Данек  <b>Danya</b>" in caption
+    assert "Саша  <b>Sasha</b>" in caption
