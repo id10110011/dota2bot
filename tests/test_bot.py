@@ -592,7 +592,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
         body = json.loads(request.content)
         assert "party_id: partyId" in body["query"]
         assert "duration_seconds: durationSeconds" in body["query"]
-        assert "position role" in body["query"]
+        assert "position role networth" in body["query"]
         assert body["variables"]["id"] == match_id
         return httpx.Response(200, json={"data": {"match": {
             "match_id": match_id, "radiant_win": True, "duration_seconds": 2254,
@@ -602,6 +602,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
                     "isRadiant": True,
                     "steamAccount": {"name": f"Nick{index + 1}", "seasonRank": 34 + index},
                     "position": f"POSITION_{index + 1}",
+                    "networth": 25340 + index * 500,
                 }
                 for index in range(5)
             ] + [{**player(9, 5, party), "isRadiant": False}],
@@ -631,6 +632,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
         "Позиция 4 · Саппорт", "Позиция 5 · Хард-саппорт",
     ]
     assert cards[-1].role == "Роль неизвестна"
+    assert [card.networth for card in cards] == [25340, 25840, 26340, 26840, 27340, None]
     assert [card.party_number for card in cards] == numbers
     assert [card.season_rank for card in cards] == [34, 35, 36, 37, 38, None]
     assert [card.name for card in cards[2:5]] == ["Nick3", "Nick4", "Nick5"]

@@ -40,6 +40,7 @@ class PlayerCard:
     tracked: bool = False
     season_rank: int | None = None
     role: str = ""
+    networth: int | None = None
 
 
 @lru_cache(maxsize=32)
@@ -124,6 +125,14 @@ def draw_rank_badge(draw, x, y, rank):
     draw.text((x + 17, y + 17), symbol, anchor="mm", font=font(17, True), fill=color)
 
 
+def draw_networth(draw, x, y, networth):
+    for offset in (4, 0, -4):
+        draw.ellipse((x, y + offset - 3, x + 20, y + offset + 3),
+                     fill=GPM_GOLD, outline="#a87431", width=1)
+    amount = f"{networth:,}".replace(",", " ") if type(networth) is int else "—"
+    draw.text((x + 29, y), amount, anchor="lm", font=font(23, True), fill=GPM_GOLD)
+
+
 async def render_card(client, radiant_win, subtitle, players):
     paths = dict.fromkeys(path for p in players for path in (p.portrait, *p.slots) if path)
     results = await asyncio.gather(*(artwork(client, path) for path in paths))
@@ -176,8 +185,9 @@ async def render_card(client, radiant_win, subtitle, players):
             draw.text((x0 + 42, top + 84), hero, anchor="lm", font=face, fill="#a9b9de")
             if player.role:
                 role, role_face = fit(draw, player.role, 19, 315)
-                draw.text((x0 + 42, top + 130), role, anchor="lm", font=role_face, fill="#a9b9de")
-            draw.text((x0 + 42, top + 180), player.stats, anchor="lm", font=font(32, True), fill=GPM_GOLD)
+                draw.text((x0 + 42, top + 119), role, anchor="lm", font=role_face, fill="#a9b9de")
+            draw_networth(draw, x0 + 42, top + 151, player.networth)
+            draw.text((x0 + 42, top + 189), player.stats, anchor="lm", font=font(32, True), fill=GPM_GOLD)
             draw.text((x0 + 42, top + 231), player.kda, anchor="lm", font=font(23), fill="#f3f5ff")
             marker_bottom = top + 250
             medal_center = x0 + 420

@@ -177,7 +177,7 @@ class Stratz:
                    players {
                      account_id: steamAccountId isRadiant player_slot: playerSlot
                      party_id: partyId steamAccount { name seasonRank }
-                     hero_id: heroId gold_per_min: goldPerMinute kills deaths assists position role
+                     hero_id: heroId gold_per_min: goldPerMinute kills deaths assists position role networth
                      item_0: item0Id item_1: item1Id item_2: item2Id
                      item_3: item3Id item_4: item4Id item_5: item5Id
                      backpack_0: backpack0Id backpack_1: backpack1Id backpack_2: backpack2Id
@@ -466,6 +466,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
             tracked=name is not None,
             season_rank=player.get("season_rank"),
             role=player_role(player),
+            networth=player.get("networth"),
         ))
     yield "match", "\n\n".join(lines), radiant_win, subtitle, cards, "\n".join(caption_lines)
 
