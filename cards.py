@@ -12,6 +12,10 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 CDN = "https://cdn.cloudflare.steamstatic.com"
 GPM_GOLD = "#f6ca63"
+GPM_LABEL = "#cfad6f"
+ROLE_BLUE = "#97c9e6"
+STATS_WHITE = "#f3f5ff"
+STATS_MUTED = "#a9b9de"
 ASSETS = Path(__file__).resolve().parent / "assets"
 RANK_ART = ASSETS / "ranks"
 RANKS = {
@@ -31,7 +35,7 @@ class PlayerCard:
     name: str
     hero: str
     portrait: str | None
-    stats: str
+    gpm: int | None
     kda: str
     slots: tuple[str | None, ...]
     radiant: bool
@@ -59,9 +63,9 @@ def font(size, bold=False):
     return ImageFont.load_default(size)
 
 
-@lru_cache(maxsize=1)
-def victory_font():
-    return ImageFont.truetype(ASSETS / "fonts" / "RussoOne-Regular.ttf", 39)
+@lru_cache(maxsize=4)
+def display_font(size):
+    return ImageFont.truetype(ASSETS / "fonts" / "RussoOne-Regular.ttf", size)
 
 
 def fit(draw, text, size, width, bold=False):
@@ -130,7 +134,7 @@ def draw_networth(draw, x, y, networth):
         draw.ellipse((x, y + offset - 3, x + 20, y + offset + 3),
                      fill=GPM_GOLD, outline="#a87431", width=1)
     amount = f"{networth:,}".replace(",", " ") if type(networth) is int else "—"
-    draw.text((x + 29, y), amount, anchor="lm", font=font(23, True), fill=GPM_GOLD)
+    draw.text((x + 29, y), amount, anchor="lm", font=display_font(27), fill=GPM_GOLD)
 
 
 async def render_card(client, radiant_win, subtitle, players):
@@ -163,7 +167,7 @@ async def render_card(client, radiant_win, subtitle, players):
         accent = colors[team_index]
         if (team_index == 0) == radiant_win:
             title = ("Победа сил Света", "Победа сил Тьмы")[team_index]
-            draw.text((x0 + panel // 2, 91), title, anchor="mm", font=victory_font(), fill=accent)
+            draw.text((x0 + panel // 2, 91), title, anchor="mm", font=display_font(39), fill=accent)
         draw.line((x0 + 34, 116, x0 + panel - 28, 116), fill=accent, width=2)
         for index, player in enumerate(team):
             top = header + index * row
@@ -184,11 +188,18 @@ async def render_card(client, radiant_win, subtitle, players):
             hero, face = fit(draw, player.hero, 25, 315)
             draw.text((x0 + 42, top + 84), hero, anchor="lm", font=face, fill="#a9b9de")
             if player.role:
-                role, role_face = fit(draw, player.role, 19, 315)
-                draw.text((x0 + 42, top + 119), role, anchor="lm", font=role_face, fill="#a9b9de")
+                role, role_face = fit(draw, player.role, 20, 315, bold=True)
+                draw.text((x0 + 42, top + 119), role, anchor="lm", font=role_face, fill=ROLE_BLUE)
             draw_networth(draw, x0 + 42, top + 151, player.networth)
-            draw.text((x0 + 42, top + 189), player.stats, anchor="lm", font=font(32, True), fill=GPM_GOLD)
-            draw.text((x0 + 42, top + 231), player.kda, anchor="lm", font=font(23), fill="#f3f5ff")
+
+            gpm = str(player.gpm) if player.gpm is not None else "—"
+            gpm_face = display_font(30)
+            draw.text((x0 + 42, top + 190), gpm, anchor="lm", font=gpm_face, fill=GPM_GOLD)
+            gpm_end = x0 + 42 + draw.textlength(gpm, font=gpm_face)
+            draw.text((gpm_end + 10, top + 190), "GPM", anchor="lm", font=font(17, True), fill=GPM_LABEL)
+
+            draw.text((x0 + 42, top + 231), "K/D/A", anchor="lm", font=font(17, True), fill=STATS_MUTED)
+            draw.text((x0 + 113, top + 231), player.kda, anchor="lm", font=font(24, True), fill=STATS_WHITE)
             marker_bottom = top + 250
             medal_center = x0 + 420
             medal = rank_medal(player.season_rank)

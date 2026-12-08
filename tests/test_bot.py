@@ -628,8 +628,8 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
     [(subtitle, cards)] = rendered
     assert "Длительность 37:34" in subtitle
     assert [card.role for card in cards[:5]] == [
-        "Позиция 1 · Керри", "Позиция 2 · Мидер", "Позиция 3 · Офлейнер",
-        "Позиция 4 · Саппорт", "Позиция 5 · Хард-саппорт",
+        "Керри", "Мидер", "Офлейнер",
+        "Саппорт", "Хард-саппорт",
     ]
     assert cards[-1].role == "Роль неизвестна"
     assert [card.networth for card in cards] == [25340, 25840, 26340, 26840, 27340, None]

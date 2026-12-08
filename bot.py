@@ -342,11 +342,11 @@ def player_nickname(name, player):
 
 def player_role(player):
     positions = {
-        "POSITION_1": "Позиция 1 · Керри",
-        "POSITION_2": "Позиция 2 · Мидер",
-        "POSITION_3": "Позиция 3 · Офлейнер",
-        "POSITION_4": "Позиция 4 · Саппорт",
-        "POSITION_5": "Позиция 5 · Хард-саппорт",
+        "POSITION_1": "Керри",
+        "POSITION_2": "Мидер",
+        "POSITION_3": "Офлейнер",
+        "POSITION_4": "Саппорт",
+        "POSITION_5": "Хард-саппорт",
     }
     roles = {
         "CORE": "Кор",
@@ -458,8 +458,8 @@ def notifications(match, tracked, catalogs, *, full_party=False):
             display_name=name if nickname else None,
             hero=catalogs.hero_name(hero_id),
             portrait=catalogs.hero_art(hero_id),
-            stats=f"{gpm} GPM" if gpm is not None else "GPM неизвестен",
-            kda=f"K / D / A   {kda}",
+            gpm=gpm,
+            kda=kda,
             slots=tuple(catalogs.item_info(player.get(slot)).get("img") for slot in ITEM_SLOTS),
             radiant=player["player_slot"] < 128,
             party_number=party_numbers.get(effective_party(player)),
