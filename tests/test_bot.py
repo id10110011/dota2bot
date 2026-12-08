@@ -416,9 +416,9 @@ def test_steam_status_batches_accounts_and_keeps_intervals_separate(tmp_path):
 
                 await steam.refresh()
                 await command("/status")
-                assert "A · 🎮 В Dota 2" in replies[-1]
-                assert "B · В другой игре" in replies[-1]
-                assert "C · Статус скрыт" in replies[-1]
+                assert "A · 🟢 В Dota 2" in replies[-1]
+                assert "B · 🔴 В другой игре" in replies[-1]
+                assert "C · ⚪ Статус скрыт" in replies[-1]
                 await command("/statusinterval 1")
                 assert steam.interval == 1
                 assert monitor.interval == 240
@@ -521,7 +521,7 @@ def test_group_can_request_status_but_cannot_manage_players(tmp_path):
         with closing(open_database(tmp_path / "group.sqlite3")) as db:
             telegram = MockTelegram()
             monitor = Monitor(db, None, telegram, {7: "Данек"})
-            steam = SimpleNamespace(states={7: "🎮 В Dota 2"})
+            steam = SimpleNamespace(states={7: "🟢 В Dota 2"})
             menu = AdminMenu(telegram, monitor, 123, steam, status_chat_id=-100)
             public_menu = AdminMenu(telegram, monitor, None, steam, status_chat_id=-100)
 
@@ -544,7 +544,7 @@ def test_group_can_request_status_but_cannot_manage_players(tmp_path):
             await command("/status", handler=public_menu)
             assert replies == [{
                 "chat_id": -100, "message_thread_id": 25,
-                "text": "Статус Steam\nДанек · 🎮 В Dota 2",
+                "text": "Статус Steam\nДанек · 🟢 В Dota 2",
             }] * 2
 
     asyncio.run(scenario())

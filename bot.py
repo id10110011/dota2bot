@@ -705,13 +705,15 @@ class SteamStatus:
                 game = profile.get("gameid")
                 if game is not None:
                     sessions[account] = str(game) == "570"
-                    label = "🎮 В Dota 2" if sessions[account] else "В другой игре"
+                    label = "🟢 В Dota 2" if sessions[account] else "🔴 В другой игре"
                 elif profile.get("communityvisibilitystate") == 3:
-                    label = "Dota 2 не отображается"
                     if type(profile.get("personastate")) is int:
                         sessions[account] = False
+                        label = "🔴 Не в Dota 2"
+                    else:
+                        label = "⚪ Статус скрыт или недоступен"
                 else:
-                    label = "Статус скрыт или недоступен"
+                    label = "⚪ Статус скрыт или недоступен"
                 states[account] = label
         self.states = {account: label for account, label in states.items() if account in self.monitor.players}
         await self.notify_sessions(sessions)
@@ -898,7 +900,7 @@ class AdminMenu:
             return
         lines = ["Статус Steam"]
         for account, name in self.monitor.players.items():
-            label = self.steam.states.get(account, "Статус скрыт или недоступен")
+            label = self.steam.states.get(account, "⚪ Статус скрыт или недоступен")
             lines.append(f"{name} · {label}")
         await self.reply_lines(lines, **options)
 
