@@ -422,9 +422,9 @@ def test_steam_status_batches_accounts_and_keeps_intervals_separate(tmp_path):
 
                 await steam.refresh()
                 await command("/status")
-                assert "A · 🟢 В Dota 2" in replies[-1]
-                assert "B · 🔴 В другой игре" in replies[-1]
-                assert "C · ⚪ Статус скрыт" in replies[-1]
+                assert "🟢 A · В Dota 2" in replies[-1]
+                assert "🔴 B · В другой игре" in replies[-1]
+                assert "⚪ C · Статус скрыт" in replies[-1]
                 await command("/statusinterval 1")
                 assert steam.interval == 1
                 assert monitor.interval == 240
@@ -550,7 +550,7 @@ def test_group_can_request_status_but_cannot_manage_players(tmp_path):
             await command("/status", handler=public_menu)
             assert replies == [{
                 "chat_id": -100, "message_thread_id": 25,
-                "text": "Статус Steam\nДанек · 🟢 В Dota 2",
+                "text": "Статус Steam\n\n🟢 Данек · В Dota 2",
             }] * 2
 
     asyncio.run(scenario())

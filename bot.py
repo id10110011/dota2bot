@@ -964,10 +964,11 @@ class AdminMenu:
             )
             await self.reply(text, **options)
             return
-        lines = ["Статус Steam"]
+        lines = ["Статус Steam", ""]
         for account, name in self.monitor.players.items():
             label = self.steam.states.get(account, "⚪ Статус скрыт или недоступен")
-            lines.append(f"{name} · {label}")
+            marker, _, description = label.partition(" ")
+            lines.append(f"{marker} {name} · {description}")
         await self.reply_lines(lines, **options)
 
     async def reply_lines(self, lines, **options):
