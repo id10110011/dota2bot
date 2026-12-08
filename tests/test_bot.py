@@ -769,7 +769,7 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
     matches = [
         {
             "id": index, "duration": 2459, "game_mode": "TURBO", "start_time": 1760473860,
-            "average_rank": 53, "radiant_win": False,
+            "radiant_win": False,
             "players": [{
                 "account_id": 7, "isRadiant": False, "kills": 6, "deaths": 2, "assists": 23,
                 "imp": 0, "position": "POSITION_2",
@@ -789,6 +789,7 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
         assert rows[0].duration == "40:59"
         assert rows[0].impact == 0
         assert rows[1].won is None
+        assert all(row.rank == 53 for row in rows)
         photo = await render_history(client, name, rows)
         with Image.open(io.BytesIO(photo)) as image:
             assert image.height >= 20 * 68
@@ -803,7 +804,10 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
             payload = json.loads(request.content)
             assert payload["variables"] == {"id": 7, "page": {"take": 20}}
             assert "players(steamAccountId: $id)" in payload["query"]
-            return httpx.Response(200, json={"data": {"player": {"matches": matches}}})
+            assert "steamAccount { seasonRank }" in payload["query"]
+            return httpx.Response(200, json={
+                "data": {"player": {"matches": matches, "steamAccount": {"seasonRank": 53}}}
+            })
         if request.url.path.endswith("/heroes/weaver.png"):
             return httpx.Response(200, content=picture.getvalue())
         assert request.url.path.endswith("/sendPhoto")
@@ -830,5 +834,40 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
                     "/graphql", "/apps/dota2/images/dota_react/heroes/weaver.png", "/bottest/sendPhoto",
                 ]
                 assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
+
+    asyncio.run(scenario())
+
+
+def test_group_stratz_links_tracked_names_in_the_same_topic(tmp_path):
+    from bot import AdminMenu
+
+    replies = []
+
+    class MockTelegram:
+        async def request(self, method, **kwargs):
+            if method == "getMe":
+                return {"username": "DotaBot"}
+            assert method == "sendMessage"
+            replies.append(kwargs["json"])
+
+    async def scenario():
+        with closing(open_database(tmp_path / "stratz.sqlite3")) as db:
+            telegram = MockTelegram()
+            monitor = Monitor(db, None, telegram, {7: "Данек & Ко", 9: "Егорчик"})
+            menu = AdminMenu(telegram, monitor, None, status_chat_id=-100)
+            message = {
+                "text": "/stratz@DotaBot", "chat": {"id": -999, "type": "supergroup"},
+                "is_topic_message": True, "message_thread_id": 25,
+            }
+            await menu.handle({"message": message})
+            assert not replies
+            message["chat"]["id"] = -100
+            await menu.handle({"message": message})
+            assert replies == [{
+                "chat_id": -100, "message_thread_id": 25, "parse_mode": "HTML",
+                "link_preview_options": {"is_disabled": True},
+                "text": '<a href="https://stratz.com/players/7">Данек &amp; Ко</a>\n'
+                        '<a href="https://stratz.com/players/9">Егорчик</a>',
+            }]
 
     asyncio.run(scenario())

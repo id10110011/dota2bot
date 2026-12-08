@@ -273,7 +273,7 @@ async def render_history(client, name, rows):
     paths = sorted({row.portrait for row in rows if row.portrait})
     portraits = dict(zip(paths, await asyncio.gather(*(artwork(client, path) for path in paths))))
     width, header, row_height = 1024, 134, 68
-    image = Image.new("RGB", (width, header + row_height * len(rows) + 18), "#101523")
+    image = Image.new("RGB", (width, header + row_height * len(rows) + 10), "#101523")
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, width, 5), fill="#78dbc3")
     title, face = fit(draw, name, 34, width - 48, True)
@@ -284,7 +284,7 @@ async def render_history(client, name, rows):
     draw.text((24, 70), summary, font=font(19), fill=STATS_MUTED)
 
     for x, label in ((24, "Герой и роль"), (343, "Итог"), (454, "K/D/A"),
-                     (562, "IMP"), (663, "Режим"), (789, "Ранг¹"), (995, "Длительность / дата")):
+                     (562, "IMP"), (663, "Режим"), (789, "Звание"), (995, "Длительность / дата")):
         draw.text((x, 115), label, anchor="rm" if x == 995 else "lm", font=font(15, True),
                   fill=STATS_MUTED)
     for index, row in enumerate(rows):
@@ -332,8 +332,6 @@ async def render_history(client, name, rows):
         draw.text((995, middle - 12), row.duration, anchor="rm", fill=STATS_WHITE, font=font(17, True))
         start, face = fit(draw, row.start, 14, 155)
         draw.text((995, middle + 12), start, anchor="rm", fill=STATS_MUTED, font=face)
-    draw.text((24, image.height - 13), "¹ Средний ранг участников матча", anchor="lm",
-              fill=STATS_MUTED, font=font(12))
 
     output = io.BytesIO()
     image.save(output, "PNG", optimize=True)

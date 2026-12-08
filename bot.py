@@ -185,10 +185,10 @@ class Stratz:
         data = await self.query(
             """query RecentMatches($id: Long!, $page: PlayerMatchesRequestType!) {
                  player(steamAccountId: $id) {
+                   steamAccount { seasonRank }
                    matches(request: $page) {
                      id start_time: startDateTime duration: durationSeconds
                      game_mode: gameMode lobby_type: lobbyType radiant_win: didRadiantWin
-                     average_rank: averageRank
                      players(steamAccountId: $id) {
                        account_id: steamAccountId isRadiant isVictory kills deaths assists imp
                        position role roleBasic lane hero { name shortName displayName }
@@ -208,7 +208,10 @@ class Stratz:
         }
         if matches and not matches_by_id:
             raise ApiError("STRATZ: история матчей аккаунта недоступна")
-        return [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
+        profile = player.get("steamAccount")
+        rank = profile.get("seasonRank") if isinstance(profile, dict) else None
+        recent = [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
+        return recent, rank
 
     async def match(self, match_id):
         data = await self.query(
@@ -431,7 +434,7 @@ def player_role(player):
     return {1: "Саппорт", 2: "Хард-саппорт"}.get(role, "Роль неизвестна")
 
 
-def history_row(match, account_id):
+def history_row(match, account_id, rank):
     player = next(
         (row for row in match.get("players") or []
          if isinstance(row, dict) and row.get("account_id") == account_id),
@@ -460,7 +463,7 @@ def history_row(match, account_id):
         kda=kda,
         impact=player.get("imp"),
         mode=match_type(match),
-        rank=match.get("average_rank"),
+        rank=rank,
         duration=f"{duration // 60}:{duration % 60:02d}" if type(duration) is int and duration > 0 else "—",
         start=match_start_label(match.get("start_time")),
     )
@@ -921,7 +924,7 @@ class AdminMenu:
         command, _, recipient = command.partition("@")
         chat_id = chat.get("id")
         group_command = (
-            command in {"/status", "/info"}
+            command in {"/status", "/info", "/stratz"}
             and chat.get("type") in {"group", "supergroup"}
             and chat_id == self.status_chat_id
         )
@@ -943,6 +946,8 @@ class AdminMenu:
             topic = message.get("message_thread_id") if message.get("is_topic_message") else None
             if command == "/info":
                 await self.reply_info(arguments, chat_id, topic)
+            elif command == "/stratz":
+                await self.reply_stratz(chat_id, topic)
             else:
                 await self.reply_status(chat_id=chat_id, message_thread_id=topic)
             return
@@ -979,6 +984,8 @@ class AdminMenu:
             await self.reply(f"Интервал опроса установлен: {self.monitor.interval} сек.")
         elif command == "/status":
             await self.reply_status()
+        elif command == "/stratz":
+            await self.reply_stratz(chat_id)
         elif command == "/statusinterval":
             if self.steam is None:
                 await self.reply("Добавьте STEAM_API_KEY в .env и перезапустите бота.")
@@ -1033,6 +1040,22 @@ class AdminMenu:
             self.monitor.players[account] = name
             await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос запомнит последний матч.")
 
+    async def reply_stratz(self, chat_id, topic=None):
+        options = {"chat_id": chat_id}
+        if topic is not None:
+            options["message_thread_id"] = topic
+        if not self.monitor.players:
+            await self.reply("Пока нет отслеживаемых игроков.", **options)
+            return
+        lines = [
+            f'<a href="https://stratz.com/players/{account}">{escape(name)}</a>'
+            for account, name in sorted(
+                self.monitor.players.items(), key=lambda player: player[1].casefold()
+            )
+        ]
+        await self.reply_lines(lines, parse_mode="HTML",
+                               link_preview_options={"is_disabled": True}, **options)
+
     async def reply_info(self, name, chat_id, topic):
         options = {"chat_id": chat_id}
         if topic is not None:
@@ -1065,9 +1088,9 @@ class AdminMenu:
                 return
             account, label = players[0]
         try:
-            matches = await self.monitor.dota.recent_matches(account)
+            matches, rank = await self.monitor.dota.recent_matches(account)
             if matches:
-                rows = [history_row(match, account) for match in matches]
+                rows = [history_row(match, account, rank) for match in matches]
                 photo = await render_history(self.monitor.dota.client, label, rows)
                 await self.telegram.request(
                     "sendPhoto", data=options, files={"photo": ("history.png", photo, "image/png")},
