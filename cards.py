@@ -283,54 +283,47 @@ async def render_history(client, name, rows):
     summary = f"Последние матчи: {len(rows)}   ·   Победы: {wins}   ·   Поражения: {losses}"
     draw.text((24, 70), summary, font=font(19), fill=STATS_MUTED)
 
-    hero_x, result_x, kda_x, impact_x, mode_x, time_x = 160, 330, 462, 585, 719, 892
-    columns = ((hero_x, "Герой и роль"), (result_x, "Итог"), (kda_x, "K/D/A"),
-               (impact_x, "IMP"), (mode_x, "Режим"), (time_x, "Длительность / дата"))
-    for x, label in columns:
-        draw.text((x, 115), label, anchor="mm", font=font(15, True), fill=STATS_MUTED)
+    for x, label in ((24, "Герой и роль"), (343, "Итог"), (454, "K/D/A"),
+                     (562, "IMP"), (663, "Режим"), (995, "Длительность / дата")):
+        draw.text((x, 115), label, anchor="rm" if x == 995 else "lm", font=font(15, True),
+                  fill=STATS_MUTED)
     for index, row in enumerate(rows):
         top = header + index * row_height
         middle = top + row_height // 2
         draw.rounded_rectangle((14, top, width - 14, top + row_height - 4), radius=9,
                                fill="#1b2336" if index % 2 == 0 else "#171e2e")
-        hero, hero_face = fit(draw, row.hero, 19, 151, True)
-        role, role_face = fit(draw, row.role, 16, 151)
-        label_width = max(draw.textlength(hero, font=hero_face), draw.textlength(role, font=role_face))
-        portrait_x = round(hero_x - (100 + label_width) / 2)
-        label_x = portrait_x + 100 + label_width / 2
+        draw.rounded_rectangle((24, top + 8, 111, top + 55), radius=5, fill="#29344d")
         portrait = portraits.get(row.portrait)
-        if portrait is None:
-            draw.rounded_rectangle((portrait_x, middle - 26, portrait_x + 87, middle + 21),
-                                   radius=5, fill="#29344d")
-        else:
-            image.paste(ImageOps.fit(portrait, (88, 48), Image.Resampling.LANCZOS),
-                        (portrait_x, middle - 26))
-        draw.text((label_x, middle - 13), hero, anchor="mm", fill=STATS_WHITE, font=hero_face)
-        draw.text((label_x, middle + 12), role, anchor="mm", fill=STATS_MUTED, font=role_face)
+        if portrait is not None:
+            image.paste(ImageOps.fit(portrait, (88, 48), Image.Resampling.LANCZOS), (24, top + 8))
+        hero, face = fit(draw, row.hero, 19, 196, True)
+        draw.text((125, middle - 13), hero, anchor="lm", fill=STATS_WHITE, font=face)
+        role, face = fit(draw, row.role, 16, 196)
+        draw.text((125, middle + 12), role, anchor="lm", fill=STATS_MUTED, font=face)
         result, background, color = (
             ("Победа", "#193a34", "#83ebc7") if row.won is True else
             ("Поражение", "#462630", "#ff9aa9") if row.won is False else
             ("—", "#29344d", STATS_MUTED)
         )
-        draw.rounded_rectangle((result_x - 52, middle - 17, result_x + 52, middle + 16), radius=8, fill=background)
-        draw.text((result_x, middle), result, anchor="mm", fill=color, font=font(14, True))
+        draw.rounded_rectangle((327, middle - 17, 430, middle + 16), radius=8, fill=background)
+        draw.text((378, middle), result, anchor="mm", fill=color, font=font(14, True))
         kda_size = 14 if len(row.kda) > 13 else 17
-        draw.text((kda_x, middle), row.kda, anchor="mm", fill=STATS_WHITE, font=font(kda_size, True))
+        draw.text((485, middle), row.kda, anchor="mm", fill=STATS_WHITE, font=font(kda_size, True))
         impact = row.impact
         if type(impact) is int:
             color = "#c69bff" if impact > 0 else "#ff9aa9" if impact < 0 else STATS_MUTED
-            draw.text((impact_x, middle - 9), f"{impact:+d}" if impact else "0",
+            draw.text((577, middle - 9), f"{impact:+d}" if impact else "0",
                       anchor="mm", fill=color, font=font(16, True))
-            draw.rectangle((impact_x - 39, middle + 10, impact_x + 39, middle + 14), fill="#30394c")
-            end = impact_x + round(max(-50, min(50, impact)) * 39 / 50)
-            draw.rectangle((min(impact_x, end), middle + 10, max(impact_x, end), middle + 14), fill=color)
+            draw.rectangle((538, middle + 10, 616, middle + 14), fill="#30394c")
+            end = 577 + round(max(-50, min(50, impact)) * 39 / 50)
+            draw.rectangle((min(577, end), middle + 10, max(577, end), middle + 14), fill=color)
         else:
-            draw.text((impact_x, middle), "—", anchor="mm", fill=STATS_MUTED, font=font(16))
-        mode, face = fit(draw, row.mode, 16, 146)
-        draw.text((mode_x, middle), mode, anchor="mm", fill=ROLE_BLUE, font=face)
-        draw.text((time_x, middle - 12), row.duration, anchor="mm", fill=STATS_WHITE, font=font(17, True))
+            draw.text((577, middle), "—", anchor="mm", fill=STATS_MUTED, font=font(16))
+        mode, face = fit(draw, row.mode, 16, 118)
+        draw.text((716, middle), mode, anchor="mm", fill=ROLE_BLUE, font=face)
+        draw.text((995, middle - 12), row.duration, anchor="rm", fill=STATS_WHITE, font=font(17, True))
         start, face = fit(draw, row.start, 14, 155)
-        draw.text((time_x, middle + 12), start, anchor="mm", fill=STATS_MUTED, font=face)
+        draw.text((995, middle + 12), start, anchor="rm", fill=STATS_MUTED, font=face)
 
     output = io.BytesIO()
     image.save(output, "PNG", optimize=True)
