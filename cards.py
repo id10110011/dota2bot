@@ -21,6 +21,7 @@ class PlayerCard:
     kda: str
     slots: tuple[str | None, ...]
     nickname: str | None = None
+    party_note: str = ""
 
 
 @lru_cache(maxsize=32)
@@ -98,6 +99,8 @@ async def render_card(client, won, subtitle, players):
         draw.text((42, top + 72), hero, font=face, fill="#a9b9de")
         draw.text((42, top + 135), player.stats, font=font(32, True), fill=accent)
         draw.text((42, top + 187), player.kda, font=font(23), fill="#f3f5ff")
+        if player.party_note:
+            draw.text((42, top + 223), player.party_note, font=font(18), fill="#a9b9de")
         tile(488, top + 15, 332, 122, player.portrait, "Нет портрета")
         for slot, path in enumerate(player.slots):
             if slot < 6:

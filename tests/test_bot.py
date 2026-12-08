@@ -30,7 +30,7 @@ def test_match_type(game_mode, lobby_type, label):
     assert match_type({"game_mode": game_mode, "lobby_type": lobby_type}) == label
 
 
-def test_separate_parties_and_opposing_teams():
+def test_combines_teammates_even_if_party_unknown_and_separates_opposing_teams():
     match = {
         "match_id": 10, "radiant_win": False,
         "players": [
@@ -42,9 +42,9 @@ def test_separate_parties_and_opposing_teams():
     messages = {
         key: body for key, body, *_ in notifications(match, names, Catalogs({}, {}, {}))
     }
-    assert set(messages) == {"1", "2", "3", "4"}
-    assert "Состав пати неизвестен" in messages["1"]
-    assert messages["3"].startswith("C — поражение")
+    assert set(messages) == {"1,2,3", "4"}
+    assert "Отслеживается в команде: 3" in messages["1,2,3"]
+    assert messages["1,2,3"].startswith("A, B, C — поражение")
     assert messages["4"].startswith("D — победа")
 
 
@@ -70,7 +70,8 @@ def test_pagination_fetches_every_new_match():
     assert offsets == [0, PAGE_SIZE, 2 * PAGE_SIZE]
 
 
-def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
+@pytest.mark.parametrize("party", [7, None])
+def test_group_notification_survives_telegram_failure_and_restart(tmp_path, party):
     match_ids = [10]
     fetches = Counter()
     telegram_calls = []
@@ -104,8 +105,8 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path):
             "match_id": 11, "radiant_win": True, "game_mode": 23, "lobby_type": 0,
             "start_time": 1704060000,
             "players": [
-                {**player(1, 0, 7), "personaname": "Danya <mid>&"},
-                player(2, 1, 7, 450), player(3, 2, 7),
+                {**player(1, 0, party), "personaname": "Danya <mid>&"},
+                player(2, 1, party, 450), player(3, 2, party),
             ],
         })
 

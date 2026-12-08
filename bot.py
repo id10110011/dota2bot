@@ -267,7 +267,7 @@ def notifications(match, tracked, catalogs):
         raise ApiError("OpenDota: детали матча ещё неполные")
 
     sizes = Counter(party for player in players if (party := party_key(player)) is not None)
-    groups = defaultdict(list)
+    team_players = defaultdict(list)
     for player in players:
         account = player.get("account_id")
         if account not in tracked:
@@ -275,26 +275,28 @@ def notifications(match, tracked, catalogs):
         slot = player.get("player_slot")
         if type(slot) is not int or not 0 <= slot <= 255:
             raise ApiError("OpenDota: команда игрока неизвестна")
-        party = party_key(player)
-        groups[party if party is not None else (account,)].append(player)
+        team_players[slot < 128].append(player)
 
     start_label = match_start_label(match.get("start_time"))
-    for group in groups.values():
+    for radiant, group in team_players.items():
         group.sort(key=lambda player: player["account_id"])
-        leader = group[0]
-        party = party_key(leader)
-        count = sizes[party]
-        reported = [
-            p["party_size"] for p in group if type(p.get("party_size")) is int
+        parties = [party_key(player) for player in group]
+        party_sizes = [
+            max(sizes[party], player["party_size"])
+            if type(player.get("party_size")) is int else sizes[party]
+            for party, player in zip(parties, group, strict=True)
         ]
-        size = max([count, *reported])
-        if size > 1:
-            party_label = f"Пати: {size} чел."
-        elif size == 1:
+        shared_party = parties[0] is not None and all(party == parties[0] for party in parties)
+        mixed_team = len(group) > 1 and not shared_party
+        if mixed_team:
+            party_label = f"Отслеживается в команде: {len(group)}"
+        elif max(party_sizes) > 1:
+            party_label = f"Пати: {max(party_sizes)} чел."
+        elif max(party_sizes) == 1:
             party_label = "Соло"
         else:
             party_label = "Состав пати неизвестен"
-        won = (leader["player_slot"] < 128) == match["radiant_win"]
+        won = radiant == match["radiant_win"]
         names = [tracked[p["account_id"]] for p in group]
         nicknames = [player_nickname(name, player) for name, player in zip(names, group, strict=True)]
         result = "Победа" if won else "Поражение"
@@ -314,7 +316,7 @@ def notifications(match, tracked, catalogs):
         subtitle = f"{start_label} · {match_type(match)} · {party_label}"
         lines = [f"{', '.join(names)} — {result.lower()}", subtitle]
         cards = []
-        for player, name, nickname in zip(group, names, nicknames, strict=True):
+        for player, name, nickname, party_size in zip(group, names, nicknames, party_sizes, strict=True):
             items = [
                 catalogs.item_name(player[slot]) for slot in ITEM_SLOTS if player.get(slot)
             ]
@@ -325,15 +327,19 @@ def notifications(match, tracked, catalogs):
                 str(player[field]) if player.get(field) is not None else "–"
                 for field in ("kills", "deaths", "assists")
             )
+            party_note = f"Пати: {party_size} чел." if mixed_team and party_size > 1 else ""
             cards.append(PlayerCard(
                 name, hero, catalogs.hero_art(player.get("hero_id")), stats,
                 f"K / D / A   {kda}",
                 tuple(catalogs.item_info(player.get(slot)).get("img") for slot in ITEM_SLOTS),
-                nickname=nickname,
+                nickname=nickname, party_note=party_note,
             ))
             item_list = ", ".join(items) or "нет данных"
             label = f"{name}  {nickname}" if nickname else name
-            lines.append(f"{label} — {hero} · {stats}\nПредметы: {item_list}")
+            details = f"{label} — {hero} · {stats}"
+            if party_note:
+                details += f" · {party_note}"
+            lines.append(f"{details}\nПредметы: {item_list}")
         key = ",".join(str(p["account_id"]) for p in group)
         body = "\n\n".join(lines)
         yield key, body, won, subtitle, cards, caption
