@@ -40,13 +40,13 @@ def test_combines_teammates_even_if_party_unknown_and_separates_opposing_teams()
         ],
     }
     names = {1: "A", 2: "B", 3: "C", 4: "D"}
-    messages = {
-        key: body for key, body, *_ in notifications(match, names, Catalogs({}, {}, {}))
-    }
-    assert set(messages) == {"1,2,3", "4"}
-    assert "Отслеживается в команде: 3" in messages["1,2,3"]
-    assert messages["1,2,3"].startswith("A, B, C — поражение")
-    assert messages["4"].startswith("D — победа")
+    [(_, _, _, _, cards, caption)] = notifications(match, names, Catalogs({}, {}, {}))
+    assert [(card.radiant, card.party_number) for card in cards] == [
+        (True, None), (True, None), (True, 1), (False, 2),
+    ]
+    assert "<b>C</b> · поражение" in caption
+    assert "<b>D</b> · победа" in caption
+
 
 
 def test_pagination_fetches_every_new_match():
@@ -114,7 +114,9 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
                 {**player(1, 0, party), "isRadiant": True, "steamAccount": {"name": "Danya <mid>&"}},
                 {**player(2, 1, party, 450), "isRadiant": True},
                 {**player(3, 2, party), "isRadiant": True},
-                {**player(4, 5, party), "isRadiant": False},
+                *({**player(slot + 1, slot, None), "isRadiant": True} for slot in (3, 4)),
+                *({**player(slot + 1, slot, party if slot < 7 else None), "isRadiant": False}
+                  for slot in range(5, 10)),
             ],
         }}})
 
@@ -139,11 +141,12 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
                 await monitor.cycle()
                 sent, card, caption = db.execute("SELECT sent, photo, caption FROM outbox").fetchone()
                 assert sent == 0
-                assert caption == "🏆 Победа\n🎮 Данек  <b>Danya &lt;mid&gt;&amp;</b>\n🎮 Саша\n🕒 01.01.2024 01:00"
+                assert caption == "🏆 Победа\n🎮 Danya &lt;mid&gt;&amp;  <b>Данек</b>\n🎮 <b>Саша</b>\n🕒 01.01.2024 01:00"
                 with Image.open(io.BytesIO(card)) as rendered:
-                    assert rendered.height > rendered.width / 2
-                    assert rendered.getpixel((550, 170)) == (19, 92, 181)
-                    assert rendered.getpixel((510, 305)) == (19, 92, 181)
+                    assert rendered.size == (1720, 1586)
+                    assert rendered.getpixel((1410, 205)) == (19, 92, 181)
+                    assert rendered.getpixel((550, 205)) == (19, 92, 181)
+                    assert rendered.getpixel((510, 340)) == (19, 92, 181)
             with closing(open_database(database)) as db:
                 monitor = Monitor(db, dota, telegram, players)
                 await monitor.cycle()
@@ -173,7 +176,7 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
         assert b"\x89PNG\r\n\x1a\n" in call
     for call in telegram_calls:
         message = call.decode(errors="replace")
-        assert "🏆 Победа\n🎮 Данек  <b>Danya &lt;mid&gt;&amp;</b>\n🎮 Саша\n🕒 01.01.2024 01:00" in message
+        assert "🏆 Победа\n🎮 Danya &lt;mid&gt;&amp;  <b>Данек</b>\n🎮 <b>Саша</b>\n🕒 01.01.2024 01:00" in message
         for unwanted in ("Турбо", "GPM", "Blink Dagger", "Матч #11", "UTC+3"):
             assert unwanted not in message
 
@@ -341,7 +344,7 @@ def test_admin_interval_persists_and_reschedules_open_dota_poll(tmp_path):
 
 
 
-def test_card_subtitle_and_player_label_with_missing_open_dota_fields():
+def test_card_subtitle_and_player_label_with_missing_fields():
     match = {
         "match_id": 60, "radiant_win": False, "game_mode": 23, "lobby_type": 0,
         "players": [{**player(1, 0, None), "personaname": " ", "name": "Alias"}],
@@ -352,9 +355,9 @@ def test_card_subtitle_and_player_label_with_missing_open_dota_fields():
     assert not won
     assert subtitle.startswith("Время начала неизвестно · Турбо")
     assert "60" not in subtitle
-    assert cards[0].name == "Игрок"
-    assert cards[0].nickname == "Alias"
-    assert caption == "🔻 Поражение\n🎮 Игрок  <b>Alias</b>\n🕒 Время начала неизвестно"
+    assert cards[0].name == "Alias"
+    assert cards[0].display_name == "Игрок"
+    assert caption == "🔻 Поражение\n🎮 Alias  <b>Игрок</b>\n🕒 Время начала неизвестно"
     assert "600 GPM" in body
 
 
@@ -561,22 +564,24 @@ def test_card_includes_untracked_party_members_by_nickname_only():
     [(key, body, won, subtitle, cards, caption)] = notifications(
         match, {1: "Данек", 2: "Саша"}, Catalogs({}, {}, {})
     )
-    assert key == "1,2"
+    assert key == "match"
     assert won
-    assert "Пати: 3 чел." in subtitle
-    assert [(card.name, card.nickname) for card in cards] == [
-        ("Данек", "Danya"), ("Саша", "Sasha"), ("Guest", None),
+    assert [(card.name, card.display_name, card.party_number) for card in cards] == [
+        ("Danya", "Данек", 1), ("Sasha", "Саша", 1), ("Guest", None, 1),
+        ("Random", None, None), ("Enemy", None, 2),
     ]
     assert "Guest" not in caption
     assert "Guest" not in body
-    assert "Данек  <b>Danya</b>" in caption
-    assert "Саша  <b>Sasha</b>" in caption
+    assert "Danya  <b>Данек</b>" in caption
+    assert "Sasha  <b>Саша</b>" in caption
 
 
-@pytest.mark.parametrize(("party", "manual", "expected"), [
-    (0, False, 5), (None, True, 5), (None, False, 2),
+@pytest.mark.parametrize(("party", "manual", "numbers"), [
+    (0, False, [1, 1, 1, 1, 1, 2]),
+    (None, True, [1, 1, 1, 1, 1, None]),
+    (None, False, [None] * 6),
 ])
-def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, manual, expected):
+def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, manual, numbers):
     import bot
 
     rendered = []
@@ -617,7 +622,5 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
 
     asyncio.run(scenario())
     [(subtitle, cards)] = rendered
-    assert len(cards) == expected
-    if expected == 5:
-        assert "Пати: 5 чел." in subtitle
-        assert [card.name for card in cards[2:]] == ["Nick3", "Nick4", "Nick5"]
+    assert [card.party_number for card in cards] == numbers
+    assert [card.name for card in cards[2:5]] == ["Nick3", "Nick4", "Nick5"]

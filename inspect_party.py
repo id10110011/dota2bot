@@ -34,7 +34,10 @@ async def inspect(match_id, tracked, dota):
     for _, _, _, subtitle, players_on_card, _ in cards:
         print(f"{subtitle} · строк на карточке: {len(players_on_card)}")
         for player in players_on_card:
-            print("  " + " · ".join(filter(None, (player.name, player.nickname, player.party_note))))
+            side = "Radiant" if player.radiant else "Dire"
+            party = f" · пати №{player.party_number}" if player.party_number is not None else ""
+            name = " · ".join(filter(None, (player.name, player.display_name)))
+            print(f"  {side} · {name}{party}")
 
 
 async def run(match_id, config_path):

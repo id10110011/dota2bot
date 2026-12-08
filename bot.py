@@ -7,7 +7,6 @@ import os
 import re
 import sqlite3
 import tomllib
-from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -369,94 +368,83 @@ def notifications(match, tracked, catalogs, *, full_party=False):
             return full_team, -1
         return party_key(player)
 
-    party_members = defaultdict(list)
-    team_players = defaultdict(list)
+    roster = []
+    watched = []
     for player in players:
-        party = effective_party(player)
-        if party is not None:
-            party_members[party].append(player)
         account = player.get("account_id")
-        if account not in tracked:
-            continue
         slot = player.get("player_slot")
         if type(slot) is not int or not 0 <= slot <= 255:
-            raise ApiError("STRATZ: команда игрока неизвестна")
-        team_players[slot < 128].append(player)
+            if account in tracked:
+                raise ApiError("STRATZ: команда игрока неизвестна")
+            continue
+        roster.append(player)
+        if account in tracked:
+            watched.append(player)
+    if not watched:
+        return
 
+    roster.sort(key=lambda player: player["player_slot"])
+    watched.sort(key=lambda player: player["account_id"])
+    parties = sorted({party for player in roster if (party := effective_party(player)) is not None})
+    party_numbers = {party: index for index, party in enumerate(parties, start=1)}
+    radiant_win = match["radiant_win"]
+    watched_teams = {player["player_slot"] < 128 for player in watched}
     start_label = match_start_label(match.get("start_time"))
-    for radiant, group in team_players.items():
-        group.sort(key=lambda player: player["account_id"])
-        parties = [effective_party(player) for player in group]
-        party_sizes = [len(party_members[party]) for party in parties]
-        shared_party = parties[0] is not None and all(party == parties[0] for party in parties)
-        mixed_team = len(group) > 1 and not shared_party
-        if mixed_team:
-            party_label = f"Отслеживается в команде: {len(group)}"
-        elif party_sizes[0] > 1:
-            party_label = f"Пати: {party_sizes[0]} чел."
-        elif parties[0] is None:
-            party_label = "Соло"
-        else:
-            party_label = "Пати: 1 участник в данных"
-        won = radiant == match["radiant_win"]
-        names = [tracked[p["account_id"]] for p in group]
-        nicknames = [player_nickname(name, player) for name, player in zip(names, group, strict=True)]
-        result = "Победа" if won else "Поражение"
-        caption_lines = [f"{'🏆' if won else '🔻'} {result}"]
-        budget = 420 // len(group)
-        for name, nickname in zip(names, nicknames, strict=True):
-            name_limit = budget * 2 // 3 if nickname else budget
-            short_name = name if len(name) <= name_limit else name[:name_limit - 1] + "…"
-            line = f"🎮 {escape(short_name, quote=False)}"
-            if nickname:
-                nick_limit = budget - len(short_name)
-                short_nick = nickname if len(nickname) <= nick_limit else nickname[:nick_limit - 1] + "…"
-                line += f"  <b>{escape(short_nick, quote=False)}</b>"
-            caption_lines.append(line)
-        caption_lines.append(f"🕒 {start_label}")
-        caption = "\n".join(caption_lines)
-        subtitle = f"{start_label} · {match_type(match)} · {party_label}"
-        lines = [f"{', '.join(names)} — {result.lower()}", subtitle]
-        rows = list(zip(group, names, nicknames, party_sizes, strict=True))
-        for party in dict.fromkeys(parties):
-            if party is None:
-                continue
-            members = sorted(party_members[party], key=lambda player: player["player_slot"])
-            for member in members:
-                if member.get("account_id") not in tracked:
-                    name = player_nickname(None, member) or "Игрок без ника"
-                    rows.append((member, name, None, len(members)))
+    subtitle = f"{start_label} · {match_type(match)}"
+    if len(watched_teams) == 1:
+        result = "🏆 Победа" if radiant_win in watched_teams else "🔻 Поражение"
+    else:
+        winner = "Radiant" if radiant_win else "Dire"
+        result = f"🏆 Победа {winner}"
+    lines = [result, subtitle]
+    caption_lines = [result]
+    budget = 390 // len(watched)
+    for player in watched:
+        name = tracked[player["account_id"]]
+        nickname = player_nickname(name, player)
+        name_limit = budget * 2 // 3 if nickname else budget
+        short_name = name if len(name) <= name_limit else name[:name_limit - 1] + "…"
+        label = f"<b>{escape(short_name, quote=False)}</b>"
+        if nickname:
+            nick_limit = budget - len(short_name)
+            short_nick = nickname if len(nickname) <= nick_limit else nickname[:nick_limit - 1] + "…"
+            label = f"{escape(short_nick, quote=False)}  {label}"
+        outcome = ""
+        if len(watched_teams) > 1:
+            outcome = " · победа" if (player["player_slot"] < 128) == radiant_win else " · поражение"
+        caption_lines.append(f"🎮 {label}{outcome}")
 
-        cards = []
-        for player, name, nickname, party_size in rows:
-            gpm = player.get("gold_per_min")
-            stats = f"{gpm} GPM" if gpm is not None else "GPM неизвестен"
-            hero = catalogs.hero_name(player.get("hero_id"))
-            kda = " / ".join(
-                str(player[field]) if player.get(field) is not None else "–"
-                for field in ("kills", "deaths", "assists")
-            )
-            party_note = f"Пати: {party_size} чел." if mixed_team and party_size > 1 else ""
-            cards.append(PlayerCard(
-                name, hero, catalogs.hero_art(player.get("hero_id")), stats,
-                f"K / D / A   {kda}",
-                tuple(catalogs.item_info(player.get(slot)).get("img") for slot in ITEM_SLOTS),
-                nickname=nickname, party_note=party_note,
-            ))
-            if player.get("account_id") not in tracked:
-                continue
-            items = [
-                catalogs.item_name(player[slot]) for slot in ITEM_SLOTS if player.get(slot)
-            ]
-            item_list = ", ".join(items) or "нет данных"
-            label = f"{name}  {nickname}" if nickname else name
-            details = f"{label} — {hero} · {stats}"
-            if party_note:
-                details += f" · {party_note}"
-            lines.append(f"{details}\nПредметы: {item_list}")
-        key = ",".join(str(p["account_id"]) for p in group)
-        body = "\n\n".join(lines)
-        yield key, body, won, subtitle, cards, caption
+        stats = player.get("gold_per_min")
+        hero = catalogs.hero_name(player.get("hero_id"))
+        name_label = f"{nickname}  {name}" if nickname else name
+        items = [catalogs.item_name(player[slot]) for slot in ITEM_SLOTS if player.get(slot)]
+        lines.append(f"{name_label}{outcome} — {hero} · {stats if stats is not None else '–'} GPM\n"
+                     f"Предметы: {', '.join(items) or 'нет данных'}")
+    caption_lines.append(f"🕒 {start_label}")
+
+    cards = []
+    for player in roster:
+        name = tracked.get(player.get("account_id"))
+        nickname = player_nickname(name, player)
+        hero_id = player.get("hero_id")
+        gpm = player.get("gold_per_min")
+        kda = " / ".join(
+            str(player[field]) if player.get(field) is not None else "–"
+            for field in ("kills", "deaths", "assists")
+        )
+        cards.append(PlayerCard(
+            name=nickname or name or "Игрок без ника",
+            display_name=name if nickname else None,
+            hero=catalogs.hero_name(hero_id),
+            portrait=catalogs.hero_art(hero_id),
+            stats=f"{gpm} GPM" if gpm is not None else "GPM неизвестен",
+            kda=f"K / D / A   {kda}",
+            slots=tuple(catalogs.item_info(player.get(slot)).get("img") for slot in ITEM_SLOTS),
+            radiant=player["player_slot"] < 128,
+            party_number=party_numbers.get(effective_party(player)),
+            tracked=name is not None,
+        ))
+    yield "match", "\n\n".join(lines), radiant_win, subtitle, cards, "\n".join(caption_lines)
 
 
 def open_database(path):
