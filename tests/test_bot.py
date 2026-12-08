@@ -636,3 +636,16 @@ def test_rank_badge_uses_individual_season_tier(rank, label):
     from cards import rank_badge
 
     assert rank_badge(rank)[0] == label
+
+
+def test_rank_medals_combine_original_tier_and_star_assets():
+    from cards import rank_medal
+
+    herald = rank_medal(11)
+    knight_one = rank_medal(31)
+    knight_four = rank_medal(34)
+    assert all(medal is not None and medal.mode == "RGBA"
+               for medal in (herald, knight_one, knight_four, rank_medal(80), rank_medal(None)))
+    assert knight_one.tobytes() != knight_four.tobytes()
+    assert herald.tobytes() != knight_one.tobytes()
+    assert knight_four.getchannel("A").getextrema() == (0, 255)

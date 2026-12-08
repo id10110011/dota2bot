@@ -5,12 +5,14 @@ import io
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 
 import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 CDN = "https://cdn.cloudflare.steamstatic.com"
 GPM_GOLD = "#f6ca63"
+RANK_ART = Path(__file__).resolve().parent / "assets" / "ranks"
 RANKS = {
     1: ("Рекрут", "#a9b393"),
     2: ("Страж", "#b3c998"),
@@ -84,6 +86,27 @@ def rank_badge(rank):
     return "Звание неизвестно", "#8996b6", "?"
 
 
+@lru_cache(maxsize=50)
+def rank_medal(rank):
+    tier, stars = divmod(rank, 10) if type(rank) is int else (0, 0)
+    if tier not in RANKS or (tier != 8 and not 1 <= stars <= 5):
+        tier, stars = 0, 0
+    try:
+        with Image.open(RANK_ART / f"rank_icon_{tier}.png") as source:
+            medal = source.convert("RGBA")
+        if 1 <= tier <= 7:
+            with Image.open(RANK_ART / f"rank_star_{stars}.png") as source:
+                medal.alpha_composite(source.convert("RGBA"))
+    except OSError:
+        return None
+    box = medal.getbbox()
+    if box is None:
+        return None
+    medal = medal.crop(box)
+    medal.thumbnail((112, 106), Image.Resampling.LANCZOS)
+    return medal
+
+
 def draw_rank_badge(draw, x, y, rank):
     label, color, symbol = rank_badge(rank)
     outline = (
@@ -145,7 +168,13 @@ async def render_card(client, radiant_win, subtitle, players):
             draw.text((x0 + 42, top + 72), hero, font=face, fill="#a9b9de")
             draw.text((x0 + 42, top + 135), player.stats, font=font(32, True), fill=GPM_GOLD)
             draw.text((x0 + 42, top + 187), player.kda, font=font(23), fill="#f3f5ff")
-            draw_rank_badge(draw, x0 + 42, top + 218, player.season_rank)
+            medal = rank_medal(player.season_rank)
+            if medal is not None:
+                image.paste(medal, (x0 + 354 - medal.width // 2, top + 160 - medal.height // 2), medal)
+                rank_label, rank_color, _ = rank_badge(player.season_rank)
+                draw.text((x0 + 42, top + 224), rank_label, font=font(19, True), fill=rank_color)
+            else:
+                draw_rank_badge(draw, x0 + 42, top + 218, player.season_rank)
             if player.party_number is not None:
                 party_color = party_colors[(player.party_number - 1) % len(party_colors)]
                 draw.ellipse((x0 + 413, top + 208, x0 + 455, top + 250), fill="#101426",
