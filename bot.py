@@ -20,6 +20,8 @@ from cards import PlayerCard, render_card
 LOG = logging.getLogger(__name__)
 OPENDOTA = "https://api.opendota.com/api"
 PAGE_SIZE = 50
+MIN_POLL_SECONDS = 180
+MAX_POLL_SECONDS = 300
 ITEM_SLOTS = (
     *(f"item_{slot}" for slot in range(6)),
     *(f"backpack_{slot}" for slot in range(3)),
@@ -56,7 +58,7 @@ class Settings:
                 raise ValueError("Укажите уникальные аккаунты и имена длиной от 1 до 64 символов")
             players[account_id] = name
         interval = config.get("poll_seconds", 240)
-        if type(interval) is not int or not 180 <= interval <= 300:
+        if type(interval) is not int or not MIN_POLL_SECONDS <= interval <= MAX_POLL_SECONDS:
             raise ValueError("poll_seconds должен быть от 180 до 300")
 
         local_env = dotenv_values(
@@ -287,6 +289,10 @@ def open_database(path):
     db = sqlite3.connect(path)
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            name TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS admin_players (
             account_id INTEGER PRIMARY KEY,
             name TEXT NOT NULL
@@ -314,7 +320,7 @@ def open_database(path):
 
 
 class Monitor:
-    def __init__(self, db, dota, telegram, players):
+    def __init__(self, db, dota, telegram, players, interval=240):
         self.db = db
         self.dota = dota
         self.telegram = telegram
@@ -322,6 +328,28 @@ class Monitor:
         for account, name in db.execute("SELECT account_id, name FROM admin_players"):
             self.players.setdefault(account, name)
         self.catalogs = None
+        row = db.execute("SELECT value FROM bot_settings WHERE name = 'poll_seconds'").fetchone()
+        self.interval = row[0] if row else interval
+        self.interval_changed = asyncio.Event()
+
+    def set_interval(self, seconds):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO bot_settings VALUES ('poll_seconds', ?)
+                   ON CONFLICT(name) DO UPDATE SET value = excluded.value""",
+                (seconds,),
+            )
+        self.interval = seconds
+        self.interval_changed.set()
+
+    async def wait_for_next_poll(self, started):
+        loop = asyncio.get_running_loop()
+        while (remaining := started + self.interval - loop.time()) > 0:
+            try:
+                await asyncio.wait_for(self.interval_changed.wait(), timeout=remaining)
+            except TimeoutError:
+                return
+            self.interval_changed.clear()
 
     async def discover(self, account):
         row = self.db.execute(
@@ -430,11 +458,10 @@ class Monitor:
 
 
 class AdminMenu:
-    def __init__(self, telegram, monitor, user_id, interval):
+    def __init__(self, telegram, monitor, user_id):
         self.telegram = telegram
         self.monitor = monitor
         self.user_id = user_id
-        self.interval = interval
 
     async def reply(self, text, **options):
         await self.telegram.request(
@@ -475,7 +502,20 @@ class AdminMenu:
                 chunk += line + "\n"
             await self.reply(chunk.rstrip())
         elif command == "/interval":
-            await self.reply(f"Опрос истории OpenDota каждые {self.interval} сек.")
+            value = arguments.strip()
+            if not value:
+                await self.reply(
+                    f"Опрос истории OpenDota каждые {self.monitor.interval} сек.\n"
+                    "Чтобы изменить интервал, отправьте /interval 180"
+                )
+                return
+            if not re.fullmatch(r"[0-9]{3}", value) or not (
+                MIN_POLL_SECONDS <= int(value) <= MAX_POLL_SECONDS
+            ):
+                await self.reply(f"Укажите интервал от {MIN_POLL_SECONDS} до {MAX_POLL_SECONDS} сек.")
+                return
+            self.monitor.set_interval(int(value))
+            await self.reply(f"Интервал опроса установлен: {self.monitor.interval} сек.")
         elif command == "/addplayer":
             parts = arguments.split(maxsplit=1)
             if not parts:
@@ -515,13 +555,13 @@ class AdminMenu:
                 await asyncio.sleep(5)
 
 
-async def poll_matches(monitor, interval):
-    LOG.info("Опрос %s аккаунтов каждые %s сек.", len(monitor.players), interval)
+async def poll_matches(monitor):
+    LOG.info("Опрос %s аккаунтов каждые %s сек.", len(monitor.players), monitor.interval)
     loop = asyncio.get_running_loop()
     while True:
-        next_poll = loop.time() + interval
+        started = loop.time()
         await monitor.cycle()
-        await asyncio.sleep(max(0, next_poll - loop.time()))
+        await monitor.wait_for_next_poll(started)
 
 
 async def run(settings, resend_match=None):
@@ -529,7 +569,7 @@ async def run(settings, resend_match=None):
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
             monitor = Monitor(
                 db, OpenDota(client), Telegram(client, settings.token, settings.chat_id),
-                settings.players,
+                settings.players, settings.interval,
             )
             if resend_match is not None:
                 await monitor.replay(resend_match)
@@ -537,12 +577,12 @@ async def run(settings, resend_match=None):
             if settings.admin_user_id is None:
                 if not monitor.players:
                     raise ApiError("Добавьте игрока в config.toml или настройте ADMIN_USER_ID для меню")
-                await poll_matches(monitor, settings.interval)
+                await poll_matches(monitor)
                 return
-            menu = AdminMenu(monitor.telegram, monitor, settings.admin_user_id, settings.interval)
+            menu = AdminMenu(monitor.telegram, monitor, settings.admin_user_id)
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(menu.poll())
-                tasks.create_task(poll_matches(monitor, settings.interval))
+                tasks.create_task(poll_matches(monitor))
 
 
 def main():

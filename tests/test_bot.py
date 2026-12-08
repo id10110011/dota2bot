@@ -245,7 +245,7 @@ def test_admin_menu_only_allows_configured_user_and_persists_players(tmp_path):
             dota, telegram = OpenDota(client), Telegram(client, "fake", -100)
             with closing(open_database(database)) as db:
                 monitor = Monitor(db, dota, telegram, {7: "Из конфига"})
-                admin = AdminMenu(telegram, monitor, 123, 240)
+                admin = AdminMenu(telegram, monitor, 123)
                 await admin.handle(update("/addplayer 456 Новый игрок", user=999))
                 await admin.handle(update("/addplayer 456 Новый игрок", chat_type="group"))
                 await admin.handle(update("/players", chat_id=999))
@@ -273,3 +273,46 @@ def test_admin_menu_only_allows_configured_user_and_persists_players(tmp_path):
     assert "Из конфига · 7" in replies[4]["text"]
     assert "Новый игрок · 456" in replies[4]["text"]
     assert "240 сек." in replies[5]["text"]
+
+
+
+def test_admin_interval_persists_and_reschedules_open_dota_poll(tmp_path):
+    from bot import AdminMenu
+
+    replies = []
+
+    class MockTelegram:
+        async def request(self, method, *, json):
+            assert method == "sendMessage"
+            replies.append(json["text"])
+
+    async def scenario():
+        database = tmp_path / "bot.sqlite3"
+        telegram = MockTelegram()
+        with closing(open_database(database)) as db:
+            monitor = Monitor(db, None, telegram, {}, interval=300)
+            admin = AdminMenu(telegram, monitor, 123)
+
+            async def command(text, sender=123):
+                await admin.handle({"message": {
+                    "from": {"id": sender},
+                    "chat": {"id": sender, "type": "private"},
+                    "text": text,
+                }})
+
+            started = asyncio.get_running_loop().time() - 200
+            waiting = asyncio.create_task(monitor.wait_for_next_poll(started))
+            await asyncio.sleep(0)
+            await command("/interval 180", sender=456)
+            assert not replies
+            await command("/interval 179")
+            assert monitor.interval == 300
+            assert not waiting.done()
+            await command("/interval 180")
+            await asyncio.wait_for(waiting, timeout=1)
+            await command("/interval")
+            assert "180 сек." in replies[-1]
+        with closing(open_database(database)) as db:
+            assert Monitor(db, None, telegram, {}, interval=240).interval == 180
+
+    asyncio.run(scenario())
