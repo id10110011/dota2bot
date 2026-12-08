@@ -526,8 +526,8 @@ def test_group_can_request_status_but_cannot_manage_players(tmp_path):
     async def scenario():
         with closing(open_database(tmp_path / "group.sqlite3")) as db:
             telegram = MockTelegram()
-            monitor = Monitor(db, None, telegram, {7: "Данек"})
-            steam = SimpleNamespace(states={7: "🟢 В Dota 2"})
+            monitor = Monitor(db, None, telegram, {7: "Данек", 9: "Егорчик"})
+            steam = SimpleNamespace(states={7: "🟢 В Dota 2", 9: "🔴"})
             menu = AdminMenu(telegram, monitor, 123, steam, status_chat_id=-100)
             public_menu = AdminMenu(telegram, monitor, None, steam, status_chat_id=-100)
 
@@ -544,13 +544,13 @@ def test_group_can_request_status_but_cannot_manage_players(tmp_path):
             await command("/removeplayer 7", sender=123)
             await command("/addplayer 8 Someone")
             assert not replies
-            assert monitor.players == {7: "Данек"}
+            assert monitor.players == {7: "Данек", 9: "Егорчик"}
             assert monitor.interval == 240
             await command("/status@dota_updates_bot")
             await command("/status", handler=public_menu)
             assert replies == [{
                 "chat_id": -100, "message_thread_id": 25,
-                "text": "Статус Steam\n\n🟢 Данек · В Dota 2",
+                "text": "Статус Steam\n\n🟢 Данек · В Dota 2\n🔴 Егорчик",
             }] * 2
 
     asyncio.run(scenario())
