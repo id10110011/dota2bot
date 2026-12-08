@@ -173,11 +173,11 @@ class Stratz:
             """query MatchDetails($id: Long!) {
                  match(id: $id) {
                    match_id: id radiant_win: didRadiantWin start_time: startDateTime
-                   game_mode: gameMode lobby_type: lobbyType
+                   game_mode: gameMode lobby_type: lobbyType duration_seconds: durationSeconds
                    players {
                      account_id: steamAccountId isRadiant player_slot: playerSlot
                      party_id: partyId steamAccount { name seasonRank }
-                     hero_id: heroId gold_per_min: goldPerMinute kills deaths assists
+                     hero_id: heroId gold_per_min: goldPerMinute kills deaths assists position role
                      item_0: item0Id item_1: item1Id item_2: item2Id
                      item_3: item3Id item_4: item4Id item_5: item5Id
                      backpack_0: backpack0Id backpack_1: backpack1Id backpack_2: backpack2Id
@@ -340,6 +340,22 @@ def player_nickname(name, player):
     return None
 
 
+def player_role(player):
+    positions = {
+        "POSITION_1": "Позиция 1 · Керри",
+        "POSITION_2": "Позиция 2 · Мидер",
+        "POSITION_3": "Позиция 3 · Офлейнер",
+        "POSITION_4": "Позиция 4 · Саппорт",
+        "POSITION_5": "Позиция 5 · Хард-саппорт",
+    }
+    roles = {
+        "CORE": "Кор",
+        "LIGHT_SUPPORT": "Саппорт",
+        "HARD_SUPPORT": "Хард-саппорт",
+    }
+    return positions.get(player.get("position")) or roles.get(player.get("role"), "Роль неизвестна")
+
+
 def notifications(match, tracked, catalogs, *, full_party=False):
     players = match.get("players")
     if (
@@ -392,6 +408,10 @@ def notifications(match, tracked, catalogs, *, full_party=False):
     watched_teams = {player["player_slot"] < 128 for player in watched}
     start_label = match_start_label(match.get("start_time"))
     subtitle = f"{start_label} · {match_type(match)}"
+    duration = match.get("duration_seconds")
+    if type(duration) is int and duration > 0:
+        minutes, seconds = divmod(duration, 60)
+        subtitle += f" · Длительность {minutes}:{seconds:02d}"
     if len(watched_teams) == 1:
         result = "🏆 Победа" if radiant_win in watched_teams else "🔻 Поражение"
     else:
@@ -445,6 +465,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
             party_number=party_numbers.get(effective_party(player)),
             tracked=name is not None,
             season_rank=player.get("season_rank"),
+            role=player_role(player),
         ))
     yield "match", "\n\n".join(lines), radiant_win, subtitle, cards, "\n".join(caption_lines)
 

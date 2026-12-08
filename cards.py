@@ -39,6 +39,7 @@ class PlayerCard:
     party_number: int | None = None
     tracked: bool = False
     season_rank: int | None = None
+    role: str = ""
 
 
 @lru_cache(maxsize=32)
@@ -171,6 +172,9 @@ async def render_card(client, radiant_win, subtitle, players):
                 draw.text((x0 + 57 + name_width, top + 27), display, font=display_face, fill="#f3f5ff")
             hero, face = fit(draw, player.hero, 25, 315)
             draw.text((x0 + 42, top + 72), hero, font=face, fill="#a9b9de")
+            if player.role:
+                role, role_face = fit(draw, player.role, 19, 315)
+                draw.text((x0 + 42, top + 103), role, font=role_face, fill="#a9b9de")
             draw.text((x0 + 42, top + 135), player.stats, font=font(32, True), fill=GPM_GOLD)
             draw.text((x0 + 42, top + 187), player.kda, font=font(23), fill="#f3f5ff")
             marker_bottom = top + 250
