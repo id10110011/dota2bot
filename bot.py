@@ -161,6 +161,24 @@ class OpenDota:
                     return row.get("party_size")
         return None
 
+    async def enrich_party_sizes(self, match, tracked):
+        players = match.get("players")
+        if isinstance(players, list):
+            for player in players:
+                if not isinstance(player, dict):
+                    continue
+                account = player.get("account_id")
+                if account not in tracked or party_key(player) or player.get("party_size"):
+                    continue
+                try:
+                    size = await self.recent_party_size(account, match["match_id"])
+                except ApiError as exc:
+                    LOG.warning("Матч %s: не удалось уточнить размер пати: %s", match["match_id"], exc)
+                    continue
+                if type(size) is int and 1 <= size <= 5:
+                    player["party_size"] = size
+
+
     async def catalogs(self):
         heroes, ids, items = await asyncio.gather(
             *(self.get(f"constants/{resource}") for resource in ("heroes", "item_ids", "items"))
@@ -478,16 +496,20 @@ async def wait_for_poll(started, interval, changed):
         changed.clear()
 
 
+def load_tracked_players(db, configured):
+    players = dict(configured)
+    players.update(db.execute("SELECT account_id, name FROM admin_players"))
+    for (account,) in db.execute("SELECT account_id FROM removed_players"):
+        players.pop(account, None)
+    return players
+
+
 class Monitor:
     def __init__(self, db, dota, telegram, players, interval=240):
         self.db = db
         self.dota = dota
         self.telegram = telegram
-        self.players = dict(players)
-        for account, name in db.execute("SELECT account_id, name FROM admin_players"):
-            self.players[account] = name
-        for (account,) in db.execute("SELECT account_id FROM removed_players"):
-            self.players.pop(account, None)
+        self.players = load_tracked_players(db, players)
         self.catalogs = None
         self.interval = read_interval(db, "poll_seconds", interval)
         self.interval_changed = asyncio.Event()
@@ -533,21 +555,8 @@ class Monitor:
         match = await self.dota.get(f"matches/{match_id}")
         if not isinstance(match, dict) or match.get("match_id") != match_id:
             raise ApiError("OpenDota: неожиданный идентификатор матча")
-        players = match.get("players")
-        if not full_party and isinstance(players, list):
-            for player in players:
-                if not isinstance(player, dict):
-                    continue
-                account = player.get("account_id")
-                if account not in self.players or party_key(player) or player.get("party_size"):
-                    continue
-                try:
-                    size = await self.dota.recent_party_size(account, match_id)
-                except ApiError as exc:
-                    LOG.warning("Матч %s: не удалось уточнить размер пати: %s", match_id, exc)
-                    continue
-                if type(size) is int and 1 <= size <= 5:
-                    player["party_size"] = size
+        if not full_party:
+            await self.dota.enrich_party_sizes(match, self.players)
 
         messages = []
         for key, body, won, subtitle, players, caption in notifications(
