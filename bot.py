@@ -1037,24 +1037,33 @@ class AdminMenu:
         options = {"chat_id": chat_id}
         if topic is not None:
             options["message_thread_id"] = topic
-        query = name.split()
+        query = " ".join(name.split())
         if not query:
-            await self.reply("Укажите имя игрока, например /info Данек.", **options)
+            await self.reply("Укажите имя игрока или его Steam ID. Например, /info Данек.", **options)
             return
-        normalized = " ".join(query).casefold()
-        players = [
-            (account, label) for account, label in self.monitor.players.items()
-            if " ".join(label.split()).casefold() == normalized
-        ]
-        if not players:
-            await self.reply("Игрок с таким именем не отслеживается. Имена можно посмотреть через /status.",
-                             **options)
-            return
-        if len(players) > 1:
-            await self.reply("Отслеживается несколько игроков с таким именем. Попросите администратора "
-                             "задать им разные имена.", **options)
-            return
-        account, label = players[0]
+        if re.fullmatch(r"[0-9]+", query):
+            digits = query.lstrip("0")
+            account = int(digits) if 0 < len(digits) <= 17 else 0
+            if STEAM_ID_BASE < account < STEAM_ID_BASE + 2**32:
+                account -= STEAM_ID_BASE
+            if not 0 < account < 2**32:
+                await self.reply("Укажите корректный числовой Steam ID игрока.", **options)
+                return
+            label = self.monitor.players.get(account, f"Steam ID {account}")
+        else:
+            normalized = query.casefold()
+            players = [
+                (account, label) for account, label in self.monitor.players.items()
+                if " ".join(label.split()).casefold() == normalized
+            ]
+            if not players:
+                await self.reply("Игрок с таким именем не отслеживается. Проверьте имя через /status "
+                                 "или укажите Steam ID.", **options)
+                return
+            if len(players) > 1:
+                await self.reply("Отслеживается несколько игроков с таким именем. Укажите Steam ID.", **options)
+                return
+            account, label = players[0]
         try:
             matches = await self.monitor.dota.recent_matches(account)
             if matches:

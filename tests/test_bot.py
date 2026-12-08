@@ -754,7 +754,15 @@ def test_outbox_retries_without_polling_stratz_and_respects_telegram_limit(tmp_p
     assert delays == [15, 25]
 
 
-def test_group_info_sends_one_photo_with_twenty_recent_matches(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("argument", "tracked", "expected_name"), [
+    ("дАНЕК", {7: "Данек"}, "Данек"),
+    ("другой   игрок", {7: "Другой игрок"}, "Другой игрок"),
+    ("7", {7: "Другой игрок"}, "Другой игрок"),
+    ("76561197960265735", {}, "Steam ID 7"),
+])
+def test_group_info_sends_one_photo_with_twenty_recent_matches(
+    tmp_path, monkeypatch, argument, tracked, expected_name,
+):
     from bot import AdminMenu, render_history
 
     requests = []
@@ -774,7 +782,7 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(tmp_path, monkeyp
     Image.new("RGB", (110, 66), "#78dbc3").save(picture, "PNG")
 
     async def inspect_render(client, name, rows):
-        assert name == "Данек"
+        assert name == expected_name
         assert len(rows) == 20
         assert rows[0].won is True
         assert rows[0].role == "Мидер"
@@ -808,10 +816,10 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(tmp_path, monkeyp
         async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
             with closing(open_database(tmp_path / "info.sqlite3")) as db:
                 telegram = Telegram(client, "test", -100)
-                monitor = Monitor(db, Stratz(client, "test"), telegram, {7: "Данек"})
+                monitor = Monitor(db, Stratz(client, "test"), telegram, tracked)
                 menu = AdminMenu(telegram, monitor, None, status_chat_id=-100)
                 message = {
-                    "text": "/info   дАНЕК", "chat": {"id": -999, "type": "supergroup"},
+                    "text": f"/info   {argument}", "chat": {"id": -999, "type": "supergroup"},
                     "is_topic_message": True, "message_thread_id": 25,
                 }
                 await menu.handle({"message": message})
