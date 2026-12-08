@@ -37,9 +37,10 @@ ITEM_SLOTS = (
 
 
 class ApiError(Exception):
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, *, connection_failed=False):
         super().__init__(message)
         self.status = status
+        self.connection_failed = connection_failed
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,10 @@ async def json_request(client, service, method, url, **kwargs):
                 detail = ": " + " ".join(description.split())[:200]
         raise ApiError(f"{service}: HTTP {status}{detail}", status) from None
     except (httpx.RequestError, httpx.InvalidURL, ValueError) as exc:
-        raise ApiError(f"{service}: {type(exc).__name__}") from None
+        raise ApiError(
+            f"{service}: {type(exc).__name__}",
+            connection_failed=isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)),
+        ) from None
 
 
 class Stratz:
@@ -268,9 +272,21 @@ class Telegram:
         return "текст"
 
     async def request(self, method, **kwargs):
-        response = await json_request(
-            self.client, "Telegram", "POST", f"{self.url}/{method}", **kwargs
-        )
+        sending = method in {"sendMessage", "sendPhoto"}
+        delays = (1, 3, None) if sending else (None,)
+        if sending:
+            kwargs.setdefault("timeout", httpx.Timeout(20, connect=6))
+        for delay in delays:
+            try:
+                response = await json_request(
+                    self.client, "Telegram", "POST", f"{self.url}/{method}", **kwargs
+                )
+                break
+            except ApiError as exc:
+                if delay is None or not exc.connection_failed:
+                    raise
+                LOG.warning("%s при %s. Повтор подключения через %s сек.", exc, method, delay)
+                await asyncio.sleep(delay)
         if not isinstance(response, dict) or response.get("ok") is not True:
             raise ApiError(f"Telegram отклонил запрос {method}")
         return response.get("result")

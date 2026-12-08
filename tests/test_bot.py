@@ -663,3 +663,35 @@ def test_rank_medals_combine_original_tier_and_star_assets():
     assert knight_one.tobytes() != knight_four.tobytes()
     assert herald.tobytes() != knight_one.tobytes()
     assert knight_four.getchannel("A").getextrema() == (0, 255)
+
+
+def test_telegram_retries_only_failures_to_establish_connection(monkeypatch, caplog):
+    from bot import ApiError
+
+    delays = []
+    attempts = []
+    failures = [httpx.ConnectError, httpx.ConnectTimeout, None, httpx.ReadTimeout]
+
+    async def skip_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", skip_sleep)
+
+    def respond(request):
+        attempts.append(request.url.path.rsplit("/", 1)[-1])
+        failure = failures.pop(0)
+        if failure is not None:
+            raise failure("connection to the Telegram API", request=request)
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            telegram = Telegram(client, "123:test-token", -123)
+            assert await telegram.send("Match", b"picture") == "карточка"
+            with pytest.raises(ApiError, match="ReadTimeout"):
+                await telegram.send("Match", b"picture")
+
+    asyncio.run(scenario())
+    assert attempts == ["sendPhoto"] * 4
+    assert delays == [1, 3]
+    assert "123:test-token" not in caplog.text
