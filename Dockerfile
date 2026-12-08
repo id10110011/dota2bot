@@ -15,7 +15,7 @@ RUN apt-get update \
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt
 
-COPY --chmod=0644 bot.py cards.py inspect_party.py ./
+COPY --chmod=0644 bot.py cards.py ./
 COPY assets/ ./assets/
 RUN chmod -R a+rX /app/assets
 
