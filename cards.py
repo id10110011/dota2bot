@@ -283,10 +283,13 @@ async def render_history(client, name, rows):
     summary = f"Последние матчи: {len(rows)}   ·   Победы: {wins}   ·   Поражения: {losses}"
     draw.text((24, 70), summary, font=font(19), fill=STATS_MUTED)
 
-    for x, label in ((24, "Герой и роль"), (343, "Итог"), (454, "K/D/A"),
-                     (562, "IMP"), (663, "Режим"), (995, "Длительность / дата")):
-        draw.text((x, 115), label, anchor="rm" if x == 995 else "lm", font=font(15, True),
-                  fill=STATS_MUTED)
+    mode_x = 716
+    columns = (
+        (24, "Герой и роль", "lm"), (343, "Итог", "lm"), (454, "K/D/A", "lm"),
+        (562, "IMP", "lm"), (mode_x, "Режим", "mm"), (995, "Длительность / дата", "rm"),
+    )
+    for x, label, anchor in columns:
+        draw.text((x, 115), label, anchor=anchor, font=font(15, True), fill=STATS_MUTED)
     for index, row in enumerate(rows):
         top = header + index * row_height
         middle = top + row_height // 2
@@ -320,7 +323,7 @@ async def render_history(client, name, rows):
         else:
             draw.text((577, middle), "—", anchor="mm", fill=STATS_MUTED, font=font(16))
         mode, face = fit(draw, row.mode, 16, 118)
-        draw.text((716, middle), mode, anchor="mm", fill=ROLE_BLUE, font=face)
+        draw.text((mode_x, middle), mode, anchor="mm", fill=ROLE_BLUE, font=face)
         draw.text((995, middle - 12), row.duration, anchor="rm", fill=STATS_WHITE, font=font(17, True))
         start, face = fit(draw, row.start, 14, 155)
         draw.text((995, middle + 12), start, anchor="rm", fill=STATS_MUTED, font=face)
