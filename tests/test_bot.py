@@ -885,3 +885,64 @@ def test_history_card_accent_uses_win_rate(results, accent):
     photo = asyncio.run(render_history(None, "Данек", rows))
     with Image.open(io.BytesIO(photo)) as image:
         assert image.getpixel((512, 2)) == accent
+
+
+def test_recent_matches_skips_event_pages_and_fills_twenty():
+    dota = Stratz(None, "test")
+    pages = [
+        [{"id": i, "lobby_type": "EVENT"} for i in range(60, 40, -1)],
+        [{"id": i, "game_mode": "TURBO" if i != 33 else "MUTATION"}
+         for i in range(40, 20, -1)],
+        [{"id": i, "lobby_type": "RANKED"} for i in range(20, 0, -1)],
+    ]
+
+    expected = iter([{"take": 20}, {"take": 20, "before": 41}, {"take": 20, "before": 21}])
+
+    async def query(query, id, page):
+        assert page == next(expected)
+        return {"player": {"matches": pages.pop(0)}}
+
+    dota.query = query
+    matches = asyncio.run(dota.recent_matches(7))
+    assert [m["id"] for m in matches] == [i for i in range(40, 19, -1) if i != 33]
+
+
+def test_short_event_only_history_is_empty():
+    dota = Stratz(None, "test")
+
+    async def query(query, id, page):
+        assert page == {"take": 20}
+        return {"player": {"matches": [{"id": 8, "game_mode": 19}]}}
+
+    dota.query = query
+    assert asyncio.run(dota.recent_matches(7)) == []
+
+
+def test_auto_event_is_processed_without_notification(tmp_path):
+    async def match(match_id):
+        return {"match_id": match_id, "lobby_type": "EVENT"}
+
+    with closing(open_database(tmp_path / "events.sqlite3")) as db:
+        dota = Stratz(None, "test")
+        dota.match = match
+        monitor = Monitor(db, dota, None, {7: "Player"})
+        db.execute("INSERT INTO matches (match_id) VALUES (42)")
+        asyncio.run(monitor.prepare(42))
+        assert db.execute("SELECT processed FROM matches WHERE match_id = 42").fetchone() == (1,)
+        assert not db.execute("SELECT * FROM outbox").fetchall()
+        assert not monitor.outbox_ready.is_set()
+
+
+def test_recent_matches_counts_raw_page_before_deduplication():
+    dota = Stratz(None, "test")
+
+    async def query(query, id, page):
+        if "before" in page:
+            assert page["before"] == 2
+            return {"player": {"matches": [{"id": 1}]}}
+        matches = [{"id": i} for i in range(20, 1, -1)] + [{"id": 2}]
+        return {"player": {"matches": matches}}
+
+    dota.query = query
+    matches = asyncio.run(dota.recent_matches(7))
+    assert [m["id"] for m in matches] == list(range(20, 0, -1))

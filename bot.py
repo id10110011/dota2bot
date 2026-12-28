@@ -182,6 +182,24 @@ class Stratz:
             pagination["before"] = ids[-1]
 
     async def recent_matches(self, account_id):
+        matches_by_id = {}
+        pagination = {"take": INFO_MATCH_LIMIT}
+        while len(matches_by_id) < INFO_MATCH_LIMIT:
+            page, page_size = await self._recent_page(account_id, pagination)
+            if not page:
+                break
+            oldest = min(page)
+            if "before" in pagination and oldest >= pagination["before"]:
+                raise ApiError("STRATZ: история матчей не продвигается")
+            for mid, match in page.items():
+                if not is_event(match):
+                    matches_by_id.setdefault(mid, match)
+            if page_size < INFO_MATCH_LIMIT:
+                break
+            pagination = {"take": INFO_MATCH_LIMIT, "before": oldest}
+        return [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
+
+    async def _recent_page(self, account_id, pagination):
         data = await self.query(
             """query RecentMatches($id: Long!, $page: PlayerMatchesRequestType!) {
                  player(steamAccountId: $id) {
@@ -195,7 +213,7 @@ class Stratz:
                    }
                  }
                }""",
-            id=account_id, page={"take": INFO_MATCH_LIMIT},
+            id=account_id, page=pagination,
         )
         player = data.get("player")
         matches = player.get("matches") if isinstance(player, dict) else None
@@ -207,7 +225,7 @@ class Stratz:
         }
         if matches and not matches_by_id:
             raise ApiError("STRATZ: история матчей аккаунта недоступна")
-        return [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
+        return matches_by_id, len(matches)
 
     async def match(self, match_id):
         data = await self.query(
@@ -352,13 +370,20 @@ class Catalogs:
         return self.item_info(item_id).get("dname") or key.replace("_", " ") or f"#{item_id}"
 
 
+def is_event(match):
+    mode, lobby = match.get("game_mode"), match.get("lobby_type")
+    if mode in {23, "TURBO"}:
+        return False
+    return lobby in {12, "EVENT", "DIRE_TIDE"} or mode in {
+        7, 9, 19, 24, "EVENT", "THE_DIRETIDE", "THE_GREEVILING", "MUTATION",
+    }
+
+
 def match_type(match):
     mode, lobby = match.get("game_mode"), match.get("lobby_type")
     if mode in {23, "TURBO"}:
         return "Турбо"
-    if lobby in {12, "EVENT", "DIRE_TIDE"} or mode in {
-        7, 9, 19, 24, "EVENT", "THE_DIRETIDE", "THE_GREEVILING", "MUTATION",
-    }:
+    if is_event(match):
         return "Ивент"
     if lobby in {5, 6, 7, "RANKED", "TEAM_MATCH", "SOLO_QUEUE"}:
         return "Рейтинг"
@@ -716,6 +741,11 @@ class Monitor:
     async def prepare(self, match_id, *, replay=False, full_party=False):
         LOG.info("Матч %s: загружаю детали и собираю карточку", match_id)
         match = await self.dota.match(match_id)
+
+        if not replay and is_event(match):
+            with self.db:
+                self.db.execute("UPDATE matches SET processed = 1 WHERE match_id = ?", (match_id,))
+            return
 
         messages = []
         for key, body, won, header, players, caption in notifications(
@@ -1095,7 +1125,7 @@ class AdminMenu:
             LOG.warning("История игрока %s: %s", account, exc)
             await self.reply("Не удалось загрузить или отправить историю матчей. Попробуйте позже.", **options)
             return
-        await self.reply("STRATZ пока не показывает матчи этого игрока.", **options)
+        await self.reply("В истории STRATZ пока нет неивентовых матчей этого игрока.", **options)
 
     async def reply_status(self, *, chat_id=None, message_thread_id=None):
         options = {}
