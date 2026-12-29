@@ -40,3 +40,17 @@ def test_bounded_downloads_deduplicate_and_ignore_bad_images():
     asyncio.run(scenario())
     assert calls == Counter(paths)
     assert 1 < peak <= MAX_DOWNLOADS
+
+
+def test_cdn_rejects_unexpected_image_formats_even_with_png_extension():
+    other = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(other, "BMP")
+
+    def respond(request):
+        return httpx.Response(200, content=other.getvalue(), headers={"Content-Type": "image/png"})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            assert await load_artwork(client, ["/apps/dota2/images/hero.png"]) == {}
+
+    asyncio.run(scenario())

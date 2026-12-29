@@ -12,7 +12,8 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024
 
 
 def _decode(data):
-    with Image.open(io.BytesIO(data)) as source:
+    # Select decoders by content. Never rely on the CDN file extension or MIME header.
+    with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as source:
         if source.width * source.height > 2_000_000:
             return None
         return source.convert("RGB")
