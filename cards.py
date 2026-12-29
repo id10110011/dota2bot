@@ -235,7 +235,8 @@ async def render_card(client, radiant_win, match_header, players):
                 draw.text((x0 + 57 + name_width, top + 36), display, anchor="lm",
                           font=display_face, fill="#f3f5ff")
             hero, face = fit(draw, player.hero, 25, 315)
-            draw.text((x0 + 42, top + 84), hero, anchor="lm", font=face, fill="#a9b9de")
+            hero_y = top + (84 if player.role else 101)
+            draw.text((x0 + 42, hero_y), hero, anchor="lm", font=face, fill="#a9b9de")
             if player.role:
                 role, role_face = fit(draw, player.role, 20, 315, bold=True)
                 draw.text((x0 + 42, top + 119), role, anchor="lm", font=role_face, fill=ROLE_BLUE)
@@ -307,9 +308,10 @@ async def render_history(client, name, rows):
     summary = f"Последние матчи: {len(rows)}   ·   Победы: {wins}   ·   Поражения: {losses}"
     draw.text((24, 70), summary, font=font(19), fill=STATS_MUTED)
 
+    hero_label = "Герой и роль" if any(row.role for row in rows) else "Герой"
     mode_x = 716
     columns = (
-        (24, "Герой и роль", "lm"), (343, "Итог", "lm"), (454, "K/D/A", "lm"),
+        (24, hero_label, "lm"), (343, "Итог", "lm"), (454, "K/D/A", "lm"),
         (577, "GPM", "mm"), (mode_x, "Режим", "mm"), (995, "Длительность / дата", "rm"),
     )
     for x, label, anchor in columns:
@@ -324,9 +326,11 @@ async def render_history(client, name, rows):
         if portrait is not None:
             image.paste(ImageOps.fit(portrait, (88, 48), Image.Resampling.LANCZOS), (24, top + 8))
         hero, face = fit(draw, row.hero, 19, 196, True)
-        draw.text((125, middle - 13), hero, anchor="lm", fill=STATS_WHITE, font=face)
-        role, face = fit(draw, row.role, 16, 196)
-        draw.text((125, middle + 12), role, anchor="lm", fill=STATS_MUTED, font=face)
+        hero_y = middle - 13 if row.role else middle
+        draw.text((125, hero_y), hero, anchor="lm", fill=STATS_WHITE, font=face)
+        if row.role:
+            role, face = fit(draw, row.role, 16, 196)
+            draw.text((125, middle + 12), role, anchor="lm", fill=STATS_MUTED, font=face)
         result, background, color = (
             ("Победа", "#193a34", "#83ebc7") if row.won is True else
             ("Поражение", "#462630", "#ff9aa9") if row.won is False else

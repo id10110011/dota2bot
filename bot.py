@@ -503,7 +503,7 @@ def player_role(player):
             1: "Керри", 2: "Мидер", 3: "Офлейнер",
         }
         return core_lanes.get(player.get("lane"), "Кор")
-    return {1: "Саппорт", 2: "Хард-саппорт"}.get(role, "Роль неизвестна")
+    return {1: "Саппорт", 2: "Хард-саппорт"}.get(role, "")
 
 
 def history_row(match, account_id):
@@ -530,7 +530,7 @@ def history_row(match, account_id):
     return HistoryRow(
         hero=hero.get("displayName") or asset.replace("_", " ").title() or "Герой неизвестен",
         portrait=hero.get("portrait") or portrait,
-        role=player_role(player) if player else "—",
+        role=player_role(player),
         won=won,
         kda=kda,
         gpm=player.get("gold_per_min"),

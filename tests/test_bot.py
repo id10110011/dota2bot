@@ -642,7 +642,7 @@ def test_steam_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, ma
         "Саппорт", "Хард-саппорт",
     ]
     assert cards[-1].name == "Enemy"
-    assert cards[-1].role == "Роль неизвестна"
+    assert cards[-1].role == ""
     assert [card.networth for card in cards] == [25340, 25840, 26340, 26840, 27340, None]
     assert [card.party_number for card in cards] == numbers
     assert [card.season_rank for card in cards] == [34, 35, 36, 37, 38, None]
@@ -787,6 +787,7 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
         assert rows[0].duration == "40:59"
         assert rows[0].gpm == 555
         assert rows[1].won is None
+        assert rows[1].role == ""
         photo = await render_history(client, name, rows)
         with Image.open(io.BytesIO(photo)) as image:
             assert image.height >= 20 * 68
@@ -1339,3 +1340,10 @@ def test_resend_finds_exact_sequence_after_restart(tmp_path, monkeypatch, global
     asyncio.run(scenario())
     assert calls.count("GetMatchHistory") == (1 if global_hit else 2)
     assert calls.count("GetMatchHistoryBySequenceNum") == 1
+
+
+@pytest.mark.parametrize("players", [[], [{"account_id": 7}], [{"account_id": 7, "position": "UNKNOWN"}]])
+def test_history_omits_unknown_role(players):
+    from bot import history_row
+
+    assert history_row({"players": players}, 7).role == ""
