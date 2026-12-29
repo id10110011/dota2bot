@@ -286,7 +286,7 @@ class HistoryRow:
     role: str
     won: bool | None
     kda: str
-    impact: int | None
+    gpm: int | None
     mode: str
     duration: str
     start: str
@@ -310,7 +310,7 @@ async def render_history(client, name, rows):
     mode_x = 716
     columns = (
         (24, "Герой и роль", "lm"), (343, "Итог", "lm"), (454, "K/D/A", "lm"),
-        (562, "IMP", "lm"), (mode_x, "Режим", "mm"), (995, "Длительность / дата", "rm"),
+        (577, "GPM", "mm"), (mode_x, "Режим", "mm"), (995, "Длительность / дата", "rm"),
     )
     for x, label, anchor in columns:
         draw.text((x, 115), label, anchor=anchor, font=font(15, True), fill=STATS_MUTED)
@@ -336,16 +336,8 @@ async def render_history(client, name, rows):
         draw.text((378, middle), result, anchor="mm", fill=color, font=font(14, True))
         kda_size = 14 if len(row.kda) > 13 else 17
         draw.text((485, middle), row.kda, anchor="mm", fill=STATS_WHITE, font=font(kda_size, True))
-        impact = row.impact
-        if type(impact) is int:
-            color = "#c69bff" if impact > 0 else "#ff9aa9" if impact < 0 else STATS_MUTED
-            draw.text((577, middle - 9), f"{impact:+d}" if impact else "0",
-                      anchor="mm", fill=color, font=font(16, True))
-            draw.rectangle((538, middle + 10, 616, middle + 14), fill="#30394c")
-            end = 577 + round(max(-50, min(50, impact)) * 39 / 50)
-            draw.rectangle((min(577, end), middle + 10, max(577, end), middle + 14), fill=color)
-        else:
-            draw.text((577, middle), "—", anchor="mm", fill=STATS_MUTED, font=font(16))
+        gpm = str(row.gpm) if type(row.gpm) is int else "—"
+        draw.text((577, middle), gpm, anchor="mm", fill=GPM_GOLD, font=font(16, True))
         mode, face = fit(draw, row.mode, 16, 118)
         draw.text((mode_x, middle), mode, anchor="mm", fill=ROLE_BLUE, font=face)
         draw.text((995, middle - 12), row.duration, anchor="rm", fill=STATS_WHITE, font=font(17, True))

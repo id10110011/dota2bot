@@ -1,7 +1,8 @@
-"""Poll STRATZ and deliver Dota 2 match notifications to Telegram."""
+"""Poll Steam and deliver Dota 2 match notifications to Telegram."""
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -19,7 +20,6 @@ from dotenv import dotenv_values
 from cards import HistoryRow, MatchHeader, PlayerCard, render_card, render_history
 
 LOG = logging.getLogger(__name__)
-STRATZ_URL = "https://api.stratz.com/graphql"
 PAGE_SIZE = 50
 INFO_MATCH_LIMIT = 20
 MIN_POLL_SECONDS = 180
@@ -55,7 +55,6 @@ class Settings:
     interval: int
     admin_user_id: int | None = None
     steam_api_key: str = ""
-    stratz_token: str = ""
 
     @classmethod
     def load(cls, path: Path):
@@ -91,14 +90,7 @@ class Settings:
         steam_key = (os.environ.get("STEAM_API_KEY") or local_env.get("STEAM_API_KEY") or "").strip()
         return cls(
             players, int(chat), token, database, interval, int(admin) if admin else None, steam_key,
-            stratz_token(path, local_env),
         )
-
-
-def stratz_token(config_path, local_env=None):
-    if local_env is None:
-        local_env = dotenv_values(config_path.with_name(".env"), encoding="utf-8-sig", interpolate=False)
-    return (os.environ.get("STRATZ_API_TOKEN") or local_env.get("STRATZ_API_TOKEN") or "").strip()
 
 
 async def json_request(client, service, method, url, **kwargs):
@@ -132,182 +124,133 @@ async def json_request(client, service, method, url, **kwargs):
         ) from None
 
 
-class Stratz:
-    def __init__(self, client, token):
-        if not token:
-            raise ApiError("Укажите STRATZ_API_TOKEN в .env или переменных окружения")
+class SteamDota:
+    def __init__(self, client, key):
+        if not key:
+            raise ApiError("Укажите STEAM_API_KEY в .env или переменных окружения")
         self.client = client
-        self.token = token
+        self.key = key
+        self._catalogs = None
+        self._initial = {}
 
-    async def query(self, query, **variables):
+    async def request(self, method, **params):
+        interface = "IEconDOTA2_570" if method == "GetHeroes" else "IDOTA2Match_570"
         payload = await json_request(
-            self.client, "STRATZ", "POST", STRATZ_URL,
-            headers={"Authorization": f"Bearer {self.token}", "User-Agent": "STRATZ_API"},
-            json={"query": query, "variables": variables},
+            self.client, f"Steam {method}", "GET",
+            f"https://api.steampowered.com/{interface}/{method}/v1/",
+            params={"key": self.key, **params},
         )
-        if not isinstance(payload, dict) or payload.get("errors"):
-            raise ApiError("STRATZ вернул ошибку GraphQL")
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise ApiError("STRATZ: данные ответа недоступны")
-        return data
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(result, dict):
+            raise ApiError(f"Steam {method}: некорректный ответ")
+        if result.get("status") == 15:
+            raise ApiError("Steam: игрок закрыл историю матчей")
+        if result.get("error") or result.get("status", 1) != 1:
+            raise ApiError(f"Steam {method}: данные недоступны")
+        return result
+
+    async def match_ids(self, account_id, take):
+        params = {"account_id": account_id, "matches_requested": take}
+        while True:
+            result = await self.request("GetMatchHistory", **params)
+            rows = result.get("matches")
+            if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or type(row.get("match_id")) is not int
+                or row["match_id"] <= 0 for row in rows
+            ):
+                raise ApiError("Steam: некорректная история матчей")
+            ids = sorted({row["match_id"] for row in rows}, reverse=True)
+            if not ids:
+                return
+            if "start_at_match_id" in params and ids[0] > params["start_at_match_id"]:
+                raise ApiError("Steam: история матчей не продвигается")
+            for mid in ids:
+                yield mid
+            remaining = result.get("results_remaining")
+            if ids[-1] == 1 or remaining == 0 or (remaining is None and len(rows) < take):
+                return
+            params["start_at_match_id"] = ids[-1] - 1
+            if take == 1:
+                take = PAGE_SIZE
+                params["matches_requested"] = take
 
     async def history(self, account_id, checkpoint):
         found = []
-        limit = 1 if not checkpoint else PAGE_SIZE
-        pagination = {"take": limit}
-        while True:
-            data = await self.query(
-                """query PlayerMatches($id: Long!, $page: PlayerMatchesRequestType!) {
-                     player(steamAccountId: $id) { matches(request: $page) { id game_mode: gameMode lobby_type: lobbyType } }
-                   }""",
-                id=account_id, page=pagination,
-            )
-            player = data.get("player")
-            page = player.get("matches") if isinstance(player, dict) else None
-            if not isinstance(page, list) or any(
-                not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0
-                for row in page
-            ):
-                raise ApiError("STRATZ: история матчей аккаунта недоступна")
-            ids = [row["id"] for row in page]
-            if ids != sorted(set(ids), reverse=True) or (
-                ids and "before" in pagination and ids[0] >= pagination["before"]
-            ):
-                raise ApiError("STRATZ: неожиданный порядок матчей в истории")
+        async for mid in self.match_ids(account_id, PAGE_SIZE if checkpoint else 1):
             if not checkpoint:
-                for row in page:
-                    if not is_event(row):
-                        return [row["id"]]
-                if len(ids) < limit:
-                    return []
-                limit = PAGE_SIZE
-                pagination = {"take": limit, "before": ids[-1]}
-                continue
-            newer = [match_id for match_id in ids if match_id > checkpoint]
-            found.extend(newer)
-            if len(ids) < limit or len(newer) < len(ids):
-                return found
-            pagination["before"] = ids[-1]
+                # Steam history summaries omit game_mode and the result.
+                match = await self.match(mid)
+                if is_event(match):
+                    continue
+                self._initial[mid] = match
+                if len(self._initial) > PAGE_SIZE:
+                    self._initial.pop(next(iter(self._initial)))
+                return [mid]
+            if mid <= checkpoint:
+                break
+            found.append(mid)
+        return found
 
     async def recent_matches(self, account_id):
-        matches_by_id = {}
-        pagination = {"take": INFO_MATCH_LIMIT}
-        while len(matches_by_id) < INFO_MATCH_LIMIT:
-            page, page_size = await self._recent_page(account_id, pagination)
-            if not page:
+        catalogs = await self.catalogs()
+        matches = []
+        async for mid in self.match_ids(account_id, INFO_MATCH_LIMIT):
+            match = await self.match(mid)
+            if is_event(match):
+                continue
+            for player in match["players"]:
+                if player.get("account_id") == account_id:
+                    hero_id = player.get("hero_id")
+                    player["hero"] = {"displayName": catalogs.hero_name(hero_id),
+                                      "portrait": catalogs.hero_art(hero_id)}
+            matches.append(match)
+            if len(matches) == INFO_MATCH_LIMIT:
                 break
-            oldest = min(page)
-            if "before" in pagination and oldest >= pagination["before"]:
-                raise ApiError("STRATZ: история матчей не продвигается")
-            for mid, match in page.items():
-                if not is_event(match):
-                    matches_by_id.setdefault(mid, match)
-            if page_size < INFO_MATCH_LIMIT:
-                break
-            pagination = {"take": INFO_MATCH_LIMIT, "before": oldest}
-        return [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
-
-    async def _recent_page(self, account_id, pagination):
-        data = await self.query(
-            """query RecentMatches($id: Long!, $page: PlayerMatchesRequestType!) {
-                 player(steamAccountId: $id) {
-                   matches(request: $page) {
-                     id start_time: startDateTime duration: durationSeconds
-                     game_mode: gameMode lobby_type: lobbyType radiant_win: didRadiantWin
-                     players(steamAccountId: $id) {
-                       account_id: steamAccountId isRadiant isVictory kills deaths assists imp
-                       position role roleBasic lane hero { name shortName displayName }
-                     }
-                   }
-                 }
-               }""",
-            id=account_id, page=pagination,
-        )
-        player = data.get("player")
-        matches = player.get("matches") if isinstance(player, dict) else None
-        if not isinstance(matches, list):
-            raise ApiError("STRATZ: история матчей аккаунта недоступна")
-        matches_by_id = {
-            match["id"]: match for match in matches
-            if isinstance(match, dict) and type(match.get("id")) is int and match["id"] > 0
-        }
-        if matches and not matches_by_id:
-            raise ApiError("STRATZ: история матчей аккаунта недоступна")
-        return matches_by_id, len(matches)
+        return matches
 
     async def match(self, match_id):
-        data = await self.query(
-            """query MatchDetails($id: Long!) {
-                 match(id: $id) {
-                   match_id: id radiant_win: didRadiantWin start_time: startDateTime
-                   game_mode: gameMode lobby_type: lobbyType duration_seconds: durationSeconds
-                   players {
-                     account_id: steamAccountId isRadiant player_slot: playerSlot
-                     party_id: partyId steamAccount { name seasonRank }
-                     hero_id: heroId gold_per_min: goldPerMinute kills deaths assists position role roleBasic lane networth
-                     item_0: item0Id item_1: item1Id item_2: item2Id
-                     item_3: item3Id item_4: item4Id item_5: item5Id
-                     backpack_0: backpack0Id backpack_1: backpack1Id backpack_2: backpack2Id
-                     item_neutral: neutral0Id
-                   }
-                 }
-               }""",
-            id=match_id,
-        )
-        match = data.get("match")
-        if not isinstance(match, dict) or match.get("match_id") != match_id:
-            raise ApiError("STRATZ: матч недоступен")
-        if isinstance(match.get("players"), list):
-            for player in match["players"]:
-                if not isinstance(player, dict):
-                    continue
-                profile = player.get("steamAccount")
-                if isinstance(profile, dict):
-                    player["personaname"] = profile.get("name")
-                    player["season_rank"] = profile.get("seasonRank")
-                slot, radiant = player.get("player_slot"), player.get("isRadiant")
-                if type(slot) is int and 0 <= slot <= 255 and type(radiant) is bool:
-                    player["player_slot"] = (slot & 127) + (0 if radiant else 128)
+        if match_id in self._initial:
+            return self._initial.pop(match_id)
+        match = await self.request("GetMatchDetails", match_id=match_id, include_persona_names=1)
+        players = match.get("players")
+        if (match.get("match_id") != match_id or type(match.get("radiant_win")) is not bool
+                or not isinstance(players, list) or not players
+                or any(not isinstance(p, dict) for p in players)):
+            raise ApiError("Steam: детали матча недоступны")
+        match["duration_seconds"] = match.get("duration")
+        for player in players:
+            slot = player.get("player_slot")
+            if type(slot) is int and 0 <= slot <= 255:
+                player["isRadiant"] = slot < 128
+            player["personaname"] = player.get("persona_name") or player.get("personaname")
+            player["networth"] = player.get("net_worth", player.get("networth"))
         return match
 
     async def catalogs(self):
-        data = await self.query(
-            """query GameCatalogs {
-                 constants {
-                   heroes { id name shortName displayName }
-                   items { id name shortName displayName }
-                 }
-               }"""
-        )
-        constants = data.get("constants")
-        if not isinstance(constants, dict) or not all(
-            isinstance(constants.get(key), list) and constants[key] for key in ("heroes", "items")
-        ):
-            raise ApiError("STRATZ: справочники недоступны")
-
-        heroes, item_ids, items = {}, {}, {}
-        asset_path = "/apps/dota2/images/dota_react"
-        for hero in constants["heroes"]:
-            if not isinstance(hero, dict) or hero.get("id") is None:
+        if self._catalogs is not None:
+            return self._catalogs
+        try:
+            result = await self.request("GetHeroes", language="en")
+        except ApiError as exc:
+            LOG.warning("%s. Использую ID героев", exc)
+            result = {}
+        heroes = {}
+        root = "/apps/dota2/images/dota_react"
+        for hero in result.get("heroes") or []:
+            if not isinstance(hero, dict) or not hero.get("id") or not isinstance(hero.get("name"), str):
                 continue
-            name = (hero.get("name") or hero.get("shortName") or "").removeprefix("npc_dota_hero_")
-            heroes[str(hero["id"])] = {
-                "localized_name": hero.get("displayName"),
-                "img": f"{asset_path}/heroes/{name}.png" if re.fullmatch(r"[a-z0-9_]+", name) else None,
-            }
-        for item in constants["items"]:
-            if not isinstance(item, dict) or item.get("id") is None:
-                continue
-            name = (item.get("name") or item.get("shortName") or "").removeprefix("item_")
-            if not name:
-                continue
-            item_ids[str(item["id"])] = name
-            items[name] = {
-                "dname": item.get("displayName"),
-                "img": f"{asset_path}/items/{name}.png" if re.fullmatch(r"[a-z0-9_]+", name) else None,
-            }
-        return Catalogs(heroes, item_ids, items)
+            name = hero["name"].removeprefix("npc_dota_hero_")
+            if re.fullmatch(r"[a-z0-9_]+", name):
+                heroes[str(hero["id"])] = {
+                    "localized_name": hero.get("localized_name") or name.replace("_", " ").title(),
+                    "img": f"{root}/heroes/{name}.png",
+                }
+        item_ids = json.loads((Path(__file__).parent / "assets/item_ids.json").read_text())
+        items = {name: {"img": f"{root}/items/{name}.png"} for name in item_ids.values()}
+        catalogs = Catalogs(heroes, item_ids, items)
+        if heroes:
+            self._catalogs = catalogs
+        return catalogs
 
 
 class Telegram:
@@ -487,11 +430,11 @@ def history_row(match, account_id):
     duration = match.get("duration")
     return HistoryRow(
         hero=hero.get("displayName") or asset.replace("_", " ").title() or "Герой неизвестен",
-        portrait=portrait,
+        portrait=hero.get("portrait") or portrait,
         role=player_role(player) if player else "—",
         won=won,
         kda=kda,
-        impact=player.get("imp"),
+        gpm=player.get("gold_per_min"),
         mode=match_type(match),
         duration=f"{duration // 60}:{duration % 60:02d}" if type(duration) is int and duration > 0 else "—",
         start=match_start_label(match.get("start_time")),
@@ -505,7 +448,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
         or any(not isinstance(player, dict) for player in players)
         or type(match.get("radiant_win")) is not bool
     ):
-        raise ApiError("STRATZ: детали матча ещё неполные")
+        raise ApiError("Steam: детали матча ещё неполные")
 
     full_team = None
     if full_party:
@@ -534,7 +477,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
         slot = player.get("player_slot")
         if type(slot) is not int or not 0 <= slot <= 255:
             if account in tracked:
-                raise ApiError("STRATZ: команда игрока неизвестна")
+                raise ApiError("Steam: команда игрока неизвестна")
             continue
         roster.append(player)
         if account in tracked:
@@ -764,7 +707,7 @@ class Monitor:
             photo = await render_card(self.dota.client, won, header, players)
             messages.append((match_id, key, body, photo, caption))
         if not messages:
-            raise ApiError("В деталях STRATZ нет ни одного игрока из текущего конфига")
+            raise ApiError("В деталях Steam нет ни одного игрока из текущего конфига")
         with self.db:
             if replay:
                 self.db.execute("DELETE FROM held_matches WHERE match_id = ?", (match_id,))
@@ -817,7 +760,7 @@ class Monitor:
             """).fetchone()[0]
             pending = [(mid,) for (mid,) in reversed(pending) if ready_id is None or mid > ready_id]
         if pending and self.catalogs is None:
-            LOG.info("STRATZ: загружаю справочники героев и предметов")
+            LOG.info("Steam: загружаю справочники героев и предметов")
             try:
                 self.catalogs = await self.dota.catalogs()
             except ApiError as exc:
@@ -1040,7 +983,7 @@ class AdminMenu:
             value = arguments.strip()
             if not value:
                 await self.reply(
-                    f"Опрос истории STRATZ каждые {self.monitor.interval} сек.\n"
+                    f"Опрос истории Steam каждые {self.monitor.interval} сек.\n"
                     "Чтобы изменить интервал, отправьте /interval 180"
                 )
                 return
@@ -1170,7 +1113,7 @@ class AdminMenu:
             LOG.warning("История игрока %s: %s", account, exc)
             await self.reply("Не удалось загрузить или отправить историю матчей. Попробуйте позже.", **options)
             return
-        await self.reply("В истории STRATZ пока нет неивентовых матчей этого игрока.", **options)
+        await self.reply("В истории Steam пока нет неивентовых матчей этого игрока.", **options)
 
     async def reply_status(self, *, chat_id=None, message_thread_id=None):
         options = {}
@@ -1230,12 +1173,10 @@ async def poll_matches(monitor):
 
 
 async def run(settings, resend_match=None, *, full_party=False):
-    if not settings.stratz_token:
-        raise ApiError("Укажите STRATZ_API_TOKEN в .env или переменных окружения")
     with closing(open_database(settings.database)) as db:
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
             monitor = Monitor(
-                db, Stratz(client, settings.stratz_token), Telegram(client, settings.token, settings.chat_id),
+                db, SteamDota(client, settings.steam_api_key), Telegram(client, settings.token, settings.chat_id),
                 settings.players, settings.interval,
             )
             LOG.info("Чат для уведомлений: %s", settings.chat_id)
@@ -1259,10 +1200,30 @@ async def run(settings, resend_match=None, *, full_party=False):
                     tasks.create_task(menu.poll())
 
 
+async def check_steam(account_id, key):
+    """Probe the real match endpoints without opening SQLite or contacting Telegram."""
+    async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+        dota = SteamDota(client, key)
+        ids = await dota.history(account_id, None)
+        if not ids:
+            raise ApiError("Steam: нет доступных неивентовых матчей")
+        match = await dota.match(ids[0])
+        if not any(p.get("account_id") == account_id for p in match["players"]):
+            raise ApiError("Steam: игрок не найден в деталях матча")
+        row = history_row(match, account_id)
+        if row.won is None:
+            raise ApiError("Steam: не удалось определить результат игрока")
+        outcome = "Победа" if row.won else "Поражение"
+        print(f"Матч {ids[0]} · {outcome} · {row.mode} · {row.duration} · K/D/A {row.kda}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config.toml"))
-    parser.add_argument("--resend-match", type=int, help="Собрать и отправить карточку матча по ID")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--check-steam", type=int, metavar="ACCOUNT_ID",
+                         help="Проверить последний матч Steam без Telegram и SQLite")
+    actions.add_argument("--resend-match", type=int, help="Собрать и отправить карточку матча по ID")
     parser.add_argument("--full-party", action="store_true", help="Подтвердить, что вся команда была одной пати")
     args = parser.parse_args()
     if args.full_party and args.resend_match is None:
@@ -1271,6 +1232,16 @@ def main():
         parser.error("--resend-match должен содержать положительный ID матча")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    if args.check_steam is not None:
+        if not 0 < args.check_steam < 2**32:
+            parser.error("--check-steam требует 32-битный Steam Account ID")
+        local = dotenv_values(args.config.with_name(".env"), encoding="utf-8-sig", interpolate=False)
+        key = (os.environ.get("STEAM_API_KEY") or local.get("STEAM_API_KEY") or "").strip()
+        try:
+            asyncio.run(check_steam(args.check_steam, key))
+        except ApiError as exc:
+            parser.exit(1, f"{exc}\n")
+        return
     try:
         settings = Settings.load(args.config)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
