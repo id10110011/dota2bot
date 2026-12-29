@@ -355,3 +355,47 @@ async def render_history(client, name, rows):
     output = io.BytesIO()
     image.save(output, "PNG", optimize=True)
     return output.getvalue()
+
+
+def render_report(rows, *, day=None, offset=0):
+    ranks = day is None
+    width, header, step = 960, 122, 82
+    image = Image.new("RGB", (width, header + step * len(rows) + 14), "#101523")
+    draw = ImageDraw.Draw(image)
+    accent = "#ffd572" if ranks else "#78dbc3"
+    draw.rectangle((0, 0, width, 5), fill=accent)
+    title = "Звания игроков" if ranks else f"Сегодня  ·  {day:%d.%m.%Y}  ·  МСК"
+    draw.text((28, 24), title, font=display_font(32), fill=STATS_WHITE)
+    labels = [(35, "№"), (86, "Игрок")]
+    if ranks:
+        labels.append((572, "Звание"))
+    else:
+        labels.extend([(433, "Игры"), (550, "Победы"), (680, "Поражения"), (844, "Винрейт")])
+    for x, label in labels:
+        draw.text((x, 95), label, anchor="lm", font=font(16, True), fill=STATS_MUTED)
+    for i, (name, value) in enumerate(rows):
+        top = header + step * i
+        y = top + 38
+        draw.rounded_rectangle((14, top, width - 14, top + 76), radius=10,
+                               fill="#1b2336" if i % 2 == 0 else "#171e2e")
+        draw.text((36, y), str(offset + i + 1), font=font(19), fill=accent, anchor="lm")
+        label, face = fit(draw, name, 22, 370 if ranks else 320, True)
+        draw.text((86, y), label, font=face, fill=STATS_WHITE, anchor="lm")
+        if ranks:
+            medal = rank_medal(value)
+            if medal is not None:
+                icon = ImageOps.contain(medal, (82, 72), Image.Resampling.LANCZOS)
+                image.paste(icon, (516 - icon.width // 2, y - icon.height // 2), icon)
+            label, color, _ = rank_badge(value)
+            draw.text((572, y), label, font=font(22, True), fill=color, anchor="lm")
+        elif value is None:
+            draw.text((433, y), "Данные недоступны", font=font(18), fill=STATS_MUTED, anchor="lm")
+        else:
+            games, wins, losses = value
+            rate = f"{wins / games:.0%}" if games and wins + losses == games else "—"
+            for x, stat, color in [(456, games, STATS_WHITE), (584, wins, "#83ebc7"),
+                                   (733, losses, "#ff9aa9"), (882, rate, STATS_WHITE)]:
+                draw.text((x, y), str(stat), font=font(22, True), fill=color, anchor="mm")
+    output = io.BytesIO()
+    image.save(output, "PNG")
+    return output.getvalue()

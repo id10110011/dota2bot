@@ -16,7 +16,7 @@ from pathlib import Path
 import httpx
 from dotenv import dotenv_values
 
-from cards import HistoryRow, MatchHeader, PlayerCard, render_card, render_history
+from cards import HistoryRow, MatchHeader, PlayerCard, rank_badge, render_card, render_history, render_report
 
 LOG = logging.getLogger(__name__)
 STRATZ_URL = "https://api.stratz.com/graphql"
@@ -152,6 +152,23 @@ class Stratz:
             raise ApiError("STRATZ: данные ответа недоступны")
         return data
 
+    async def current_rank(self, account_id):
+        data = await self.query(
+            """query PlayerRank($id: Long!) {
+                 player(steamAccountId: $id) { steamAccount { seasonRank } }
+               }""", id=account_id,
+        )
+        player = data.get("player")
+        profile = player.get("steamAccount") if isinstance(player, dict) else None
+        rank = profile.get("seasonRank") if isinstance(profile, dict) else None
+        if type(rank) is int:
+            tier, stars = divmod(rank, 10)
+            if tier == 8:
+                return 80  # Immortal has no stars.
+            if 1 <= tier <= 7 and 1 <= stars <= 5:
+                return rank
+        return None
+
     async def history(self, account_id, checkpoint):
         found = []
         limit = 1 if not checkpoint else PAGE_SIZE
@@ -190,23 +207,34 @@ class Stratz:
                 return found
             pagination["before"] = ids[-1]
 
-    async def recent_matches(self, account_id):
+    async def recent_matches(self, account_id, *, since=None):
         matches_by_id = {}
         pagination = {"take": INFO_MATCH_LIMIT}
-        while len(matches_by_id) < INFO_MATCH_LIMIT:
+        while since is not None or len(matches_by_id) < INFO_MATCH_LIMIT:
             page, page_size = await self._recent_page(account_id, pagination)
             if not page:
                 break
             oldest = min(page)
             if "before" in pagination and oldest >= pagination["before"]:
                 raise ApiError("STRATZ: история матчей не продвигается")
+            crossed_midnight = False
             for mid, match in page.items():
+                if since is not None:
+                    start = match.get("start_time")
+                    if type(start) is not int:
+                        raise ApiError("STRATZ: нет времени начала матча")
+                    if start < since:
+                        crossed_midnight = True
+                        continue
                 if not is_event(match):
                     matches_by_id.setdefault(mid, match)
-            if page_size < INFO_MATCH_LIMIT:
+            if crossed_midnight or page_size < INFO_MATCH_LIMIT:
                 break
             pagination = {"take": INFO_MATCH_LIMIT, "before": oldest}
-        return [matches_by_id[mid] for mid in sorted(matches_by_id, reverse=True)[:INFO_MATCH_LIMIT]]
+        ids = sorted(matches_by_id, reverse=True)
+        if since is None:
+            ids = ids[:INFO_MATCH_LIMIT]
+        return [matches_by_id[mid] for mid in ids]
 
     async def _recent_page(self, account_id, pagination):
         data = await self.query(
@@ -633,6 +661,10 @@ def open_database(path):
             account_id INTEGER PRIMARY KEY,
             name TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS player_ranks (
+            account_id INTEGER PRIMARY KEY,
+            rank INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS checkpoints (
             account_id INTEGER PRIMARY KEY,
             match_id INTEGER NOT NULL
@@ -721,6 +753,33 @@ class Monitor:
 
     async def wait_for_next_poll(self, started):
         await wait_for_poll(started, lambda: self.interval, self.interval_changed)
+
+    async def check_ranks(self):
+        for account in tuple(self.players):
+            try:
+                rank = await self.dota.current_rank(account)
+                if rank is None or account not in self.players:
+                    continue
+                row = self.db.execute(
+                    "SELECT rank FROM player_ranks WHERE account_id = ?", (account,)
+                ).fetchone()
+                if row and row[0] == rank:
+                    continue
+                if row:
+                    old = row[0]
+                    title = "📈 Повышение" if rank > old else "📉 Понижение"
+                    await self.telegram.send(
+                        f"{title} звания · {self.players[account]}\n"
+                        f"{rank_badge(old)[0]} → {rank_badge(rank)[0]}"
+                    )
+                # Only acknowledge a change after Telegram accepts the message.
+                if account in self.players:
+                    with self.db:
+                        self.db.execute("INSERT OR REPLACE INTO player_ranks VALUES (?, ?)", (account, rank))
+            except ApiError as exc:
+                LOG.warning("Звание игрока %s: %s", account, exc)
+                if exc.status == 429:
+                    break
 
     async def discover(self, account):
         row = self.db.execute(
@@ -993,7 +1052,7 @@ class AdminMenu:
         command, _, recipient = command.partition("@")
         chat_id = chat.get("id")
         group_command = (
-            command in {"/status", "/info", "/stratz"}
+            command in {"/status", "/info", "/stratz", "/rank", "/today"}
             and chat.get("type") in {"group", "supergroup"}
             and chat_id == self.status_chat_id
         )
@@ -1011,8 +1070,11 @@ class AdminMenu:
                 self.bot_username = bot["username"].casefold()
             if recipient.casefold() != self.bot_username:
                 return
+        topic = message.get("message_thread_id") if message.get("is_topic_message") else None
+        if command in {"/rank", "/today"}:
+            await self.reply_report(command, chat_id, topic)
+            return
         if group_command:
-            topic = message.get("message_thread_id") if message.get("is_topic_message") else None
             if command == "/info":
                 await self.reply_info(arguments, chat_id, topic)
             elif command == "/stratz":
@@ -1026,6 +1088,7 @@ class AdminMenu:
                 reply_markup={
                     "keyboard": [
                         [{"text": "/addplayer"}, {"text": "/removeplayer"}, {"text": "/players"}],
+                        [{"text": "/rank"}, {"text": "/today"}],
                         [{"text": "/interval"}, {"text": "/status"}, {"text": "/statusinterval"}],
                     ],
                     "resize_keyboard": True,
@@ -1081,6 +1144,7 @@ class AdminMenu:
             with self.monitor.db:
                 self.monitor.db.execute("INSERT OR IGNORE INTO removed_players VALUES (?)", (account,))
                 self.monitor.db.execute("DELETE FROM admin_players WHERE account_id = ?", (account,))
+                self.monitor.db.execute("DELETE FROM player_ranks WHERE account_id = ?", (account,))
                 self.monitor.db.execute("DELETE FROM checkpoints WHERE account_id = ?", (account,))
                 self.monitor.db.execute("DELETE FROM notified_steam_sessions WHERE account_id = ?", (account,))
             self.monitor.polled.discard(account)
@@ -1109,6 +1173,42 @@ class AdminMenu:
                 self.monitor.db.execute("INSERT INTO admin_players VALUES (?, ?)", (account, name))
             self.monitor.players[account] = name
             await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос покажет последний неивентовый матч.")
+
+    async def reply_report(self, command, chat_id, topic):
+        options = {"chat_id": chat_id}
+        if topic is not None:
+            options["message_thread_id"] = topic
+        if not self.monitor.players:
+            await self.reply("Пока нет отслеживаемых игроков.", **options)
+            return
+        day = datetime.now(MATCH_TIMEZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+        since = int(day.timestamp())
+        ranks = command == "/rank"
+        rows = []
+        for account, name in list(self.monitor.players.items()):
+            try:
+                if ranks:
+                    value = await self.monitor.dota.current_rank(account)
+                else:
+                    matches = await self.monitor.dota.recent_matches(account, since=since)
+                    results = [history_row(m, account).won for m in matches if m["start_time"] < since + 86400]
+                    value = (len(results), results.count(True), results.count(False))
+            except ApiError as exc:
+                LOG.warning("%s для игрока %s: %s", command, account, exc)
+                if exc.status == 429:
+                    await self.reply("STRATZ ограничил частоту запросов. Попробуйте позже.", **options)
+                    return
+                value = None
+            rows.append((name, value))
+        if ranks:
+            rows.sort(key=lambda row: (-(row[1] or 0), row[0].casefold()))
+        else:
+            rows.sort(key=lambda row: (-(row[1][1] if row[1] else -1), row[0].casefold()))
+        for start in range(0, len(rows), 20):
+            photo = render_report(rows[start:start + 20], day=None if ranks else day, offset=start)
+            await self.telegram.request(
+                "sendPhoto", data=options, files={"photo": (command[1:] + ".png", photo, "image/png")},
+            )
 
     async def reply_stratz(self, chat_id, topic=None):
         options = {"chat_id": chat_id}
@@ -1226,6 +1326,7 @@ async def poll_matches(monitor):
     while True:
         started = loop.time()
         await monitor.cycle()
+        await monitor.check_ranks()
         await monitor.wait_for_next_poll(started)
 
 

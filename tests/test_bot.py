@@ -1073,3 +1073,123 @@ def test_startup_skips_event_before_latest_ready_card(tmp_path):
         asyncio.run(monitor.cycle())
         asyncio.run(monitor.deliver())
         assert sent == ["latest"]
+
+
+def test_rank_transitions_survive_restart_and_failed_delivery(tmp_path):
+    from bot import ApiError
+
+    ranks = iter([None, 0, 62, 62, 63, 63, 63, None, 60, 55, 80, 81])
+    attempts = []
+
+    async def query(document, **variables):
+        assert "steamAccount { seasonRank }" in document
+        assert variables == {"id": 7}
+        return {"player": {"steamAccount": {"seasonRank": next(ranks)}}}
+
+    class Chat:
+        async def send(self, message):
+            attempts.append(message)
+            if len(attempts) == 1:
+                raise ApiError("Telegram unavailable")
+
+    async def scenario():
+        dota = Stratz(None, "test")
+        dota.query = query
+        path = tmp_path / "ranks.sqlite3"
+        with closing(open_database(path)) as db:
+            monitor = Monitor(db, dota, Chat(), {7: "Данек"})
+            for _ in range(4):
+                await monitor.check_ranks()
+            assert not attempts
+            await monitor.check_ranks()
+            assert db.execute("SELECT rank FROM player_ranks").fetchone() == (62,)
+        with closing(open_database(path)) as db:
+            monitor = Monitor(db, dota, Chat(), {7: "Данек"})
+            for _ in range(7):
+                await monitor.check_ranks()
+            assert db.execute("SELECT rank FROM player_ranks").fetchone() == (80,)
+
+    asyncio.run(scenario())
+    assert len(attempts) == 4
+    assert attempts[0] == attempts[1] == "📈 Повышение звания · Данек\nВластелин 2 → Властелин 3"
+    assert attempts[2] == "📉 Понижение звания · Данек\nВластелин 3 → Легенда 5"
+    assert attempts[3].endswith("Легенда 5 → Титан")
+
+
+def test_today_includes_midnight_and_more_than_twenty_games():
+    dota = Stratz(None, "test")
+    pages = []
+    midnight = 1767214800
+
+    async def query(document, id, page):
+        pages.append(page)
+        if "before" not in page:
+            rows = [{"id": i, "start_time": midnight + i, "game_mode": "TURBO"} for i in range(24, 4, -1)]
+        else:
+            rows = [
+                {"id": 4, "start_time": midnight + 3, "lobby_type": "EVENT"},
+                {"id": 3, "start_time": midnight + 2, "lobby_type": "RANKED"},
+                {"id": 2, "start_time": midnight},
+                {"id": 1, "start_time": midnight - 1},
+            ]
+        return {"player": {"matches": rows}}
+
+    dota.query = query
+    matches = asyncio.run(dota.recent_matches(7, since=midnight))
+    assert [m["id"] for m in matches] == list(range(24, 4, -1)) + [3, 2]
+    assert pages == [{"take": 20}, {"take": 20, "before": 5}]
+
+
+@pytest.mark.parametrize("command", ["/rank", "/today"])
+def test_group_report_photo_and_permissions(tmp_path, monkeypatch, command):
+    import bot
+
+    class Dota:
+        async def current_rank(self, account):
+            return {1: None, 2: 35, 3: 61}[account]
+
+        async def recent_matches(self, account, *, since):
+            assert (since + 3 * 3600) % 86400 == 0
+            if account == 1:
+                raise bot.ApiError("Private")
+            if account == 2:
+                return []
+            return [
+                {"start_time": since, "players": [{"account_id": 3, "isVictory": True}]},
+                {"start_time": since, "players": [{"account_id": 3, "isRadiant": True}], "radiant_win": False},
+            ]
+
+    photos = []
+    original = bot.render_report
+
+    def inspect(rows, **kwargs):
+        assert rows == ([("C", 61), ("B", 35), ("A", None)] if command == "/rank"
+                        else [("C", (2, 1, 1)), ("B", (0, 0, 0)), ("A", None)])
+        return original(rows, **kwargs)
+
+    monkeypatch.setattr(bot, "render_report", inspect)
+
+    class Chat:
+        async def request(self, method, data, files):
+            assert method == "sendPhoto"
+            with Image.open(io.BytesIO(files["photo"][1])) as photo:
+                photo.verify()
+            photos.append(data)
+
+    async def scenario():
+        with closing(open_database(tmp_path / "reports.sqlite3")) as db:
+            chat = Chat()
+            monitor = Monitor(db, Dota(), chat, {1: "A", 2: "B", 3: "C"})
+            menu = bot.AdminMenu(chat, monitor, 9, status_chat_id=-100)
+            message = {"text": command, "chat": {"type": "supergroup", "id": -200},
+                       "is_topic_message": True, "message_thread_id": 11}
+            await menu.handle({"message": message})
+            assert not photos
+            message["chat"]["id"] = -100
+            await menu.handle({"message": message})
+            await menu.handle({"message": {"text": command, "chat": {"type": "private", "id": 9},
+                                           "from": {"id": 9}}})
+            assert photos == [{"chat_id": -100, "message_thread_id": 11}, {"chat_id": 9}]
+            assert not db.execute("SELECT * FROM checkpoints").fetchall()
+
+    asyncio.run(scenario())
