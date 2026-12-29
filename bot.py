@@ -124,6 +124,22 @@ async def json_request(client, service, method, url, **kwargs):
         ) from None
 
 
+async def steam_profiles(client, key, batch):
+    payload = await json_request(
+        client, "Steam", "GET", STEAM_SUMMARIES,
+        params={"key": key, "steamids": ",".join(batch)},
+    )
+    root = payload.get("response") if isinstance(payload, dict) else None
+    profiles = root.get("players") if isinstance(root, dict) else None
+    if not isinstance(profiles, list):
+        raise ApiError("Steam: некорректный список игроков")
+    return {
+        batch[profile["steamid"]]: profile for profile in profiles
+        if isinstance(profile, dict) and isinstance(profile.get("steamid"), str)
+        and profile["steamid"] in batch
+    }
+
+
 class SteamDota:
     def __init__(self, client, key):
         if not key:
@@ -135,10 +151,9 @@ class SteamDota:
         self._sequences = {}
 
     async def request(self, method, **params):
-        interface = "IEconDOTA2_570" if method == "GetHeroes" else "IDOTA2Match_570"
         payload = await json_request(
             self.client, f"Steam {method}", "GET",
-            f"https://api.steampowered.com/{interface}/{method}/v1/",
+            f"https://api.steampowered.com/IDOTA2Match_570/{method}/v1/",
             params={"key": self.key, **params},
         )
         result = payload.get("result") if isinstance(payload, dict) else None
@@ -273,31 +288,38 @@ class SteamDota:
             player["networth"] = player.get("net_worth", player.get("networth"))
         return match
 
-    async def catalogs(self):
-        if self._catalogs is not None:
-            return self._catalogs
+    async def fill_nicknames(self, players):
+        missing = []
+        batch = {}
+        for player in players:
+            account = player.get("account_id")
+            # Valve uses UINT32_MAX for anonymous players.
+            if type(account) is int and 0 < account < 0xFFFFFFFF and not player_nickname(None, player):
+                batch[str(STEAM_ID_BASE + account)] = account
+                missing.append(player)
+        if not batch:
+            return
         try:
-            result = await self.request("GetHeroes", language="en")
+            profiles = await steam_profiles(self.client, self.key, batch)
         except ApiError as exc:
-            LOG.warning("%s. Использую ID героев", exc)
-            result = {}
-        heroes = {}
-        root = "/apps/dota2/images/dota_react"
-        for hero in result.get("heroes") or []:
-            if not isinstance(hero, dict) or not hero.get("id") or not isinstance(hero.get("name"), str):
-                continue
-            name = hero["name"].removeprefix("npc_dota_hero_")
-            if re.fullmatch(r"[a-z0-9_]+", name):
-                heroes[str(hero["id"])] = {
-                    "localized_name": hero.get("localized_name") or name.replace("_", " ").title(),
-                    "img": f"{root}/heroes/{name}.png",
-                }
-        item_ids = json.loads((Path(__file__).parent / "assets/item_ids.json").read_text())
-        items = {name: {"img": f"{root}/items/{name}.png"} for name in item_ids.values()}
-        catalogs = Catalogs(heroes, item_ids, items)
-        if heroes:
-            self._catalogs = catalogs
-        return catalogs
+            LOG.warning("Не удалось загрузить ники игроков: %s", exc)
+            return
+        for player in missing:
+            profile = profiles.get(player["account_id"])
+            if profile:
+                player["personaname"] = profile.get("personaname")
+
+    async def catalogs(self):
+        if self._catalogs is None:
+            assets = Path(__file__).parent / "assets"
+            root = "/apps/dota2/images/dota_react"
+            heroes = json.loads((assets / "heroes.json").read_text(encoding="utf-8"))
+            for hero in heroes.values():
+                hero["img"] = f"{root}/heroes/{hero['name']}.png"
+            item_ids = json.loads((assets / "item_ids.json").read_text(encoding="utf-8"))
+            items = {name: {"img": f"{root}/items/{name}.png"} for name in item_ids.values()}
+            self._catalogs = Catalogs(heroes, item_ids, items)
+        return self._catalogs
 
 
 class Telegram:
@@ -747,6 +769,7 @@ class Monitor:
                 self.db.execute("UPDATE matches SET processed = 1 WHERE match_id = ?", (match_id,))
             return False
 
+        await self.dota.fill_nicknames(match["players"])
         messages = []
         for key, body, won, header, players, caption in notifications(
             match, self.players, self.catalogs, full_party=full_party
@@ -895,18 +918,8 @@ class SteamStatus:
         sessions = {}
         for start in range(0, len(accounts), STEAM_BATCH_SIZE):
             batch = {str(STEAM_ID_BASE + account): account for account in accounts[start:start + STEAM_BATCH_SIZE]}
-            payload = await json_request(
-                self.client, "Steam", "GET", STEAM_SUMMARIES,
-                params={"key": self.key, "steamids": ",".join(batch)},
-            )
-            root = payload.get("response") if isinstance(payload, dict) else None
-            profiles = root.get("players") if isinstance(root, dict) else None
-            if not isinstance(profiles, list):
-                raise ApiError("Steam: некорректный список игроков")
-            for profile in profiles:
-                if not isinstance(profile, dict) or profile.get("steamid") not in batch:
-                    continue
-                account = batch[profile["steamid"]]
+            profiles = await steam_profiles(self.client, self.key, batch)
+            for account, profile in profiles.items():
                 game = profile.get("gameid")
                 if game is not None:
                     sessions[account] = str(game) == "570"

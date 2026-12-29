@@ -68,7 +68,11 @@ Copy-Item .env.example .env
 
 При успехе команда выводит ID последнего неивентового матча, результат игрока, режим, длительность и K/D/A. SQLite и Telegram не используются. Для закрытой истории или недоступного результата команда завершится с ошибкой.
 
-Карточки используют данные Steam. Победа определяется по `radiant_win` и `player_slot`. Роли, звания и состав пати могут отсутствовать. Без данных о роли сохраняется порядок слотов команды. Герои загружаются через `IEconDOTA2_570/GetHeroes/v1`. Таблица `assets/item_ids.json` содержит соответствия ID и имён предметов из раздела ItemAbilities [файла Dota 2](https://github.com/SteamDatabase/GameTracking-Dota2/blob/master/game/dota/pak01_dir/scripts/npc/npc_ability_ids.txt).
+Карточки используют данные Steam. Победа определяется по `radiant_win` и `player_slot`. Роли, звания и состав пати могут отсутствовать. Без данных о роли сохраняется порядок слотов команды. Для карточек и `/info` бот берёт названия и имена файлов из локального справочника `assets/heroes.json` на основе [dotaconstants](https://github.com/odota/dotaconstants/blob/master/build/heroes.json) (MIT, см. `assets/LICENSE-dotaconstants.txt`). Портреты загружаются с CDN Valve. После выхода новых героев обновите справочник.
+
+Для карточки результата бот запрашивает недостающие ники одним вызовом `GetPlayerSummaries`. Если Steam скрыл ID игрока или запрос не удался, карточка всё равно отправляется с доступными именами.
+
+Таблица `assets/item_ids.json` содержит соответствия ID и имён предметов из раздела ItemAbilities [файла Dota 2](https://github.com/SteamDatabase/GameTracking-Dota2/blob/master/game/dota/pak01_dir/scripts/npc/npc_ability_ids.txt).
 
 При каждом запуске бот объединяет неотправленные карточки, необработанные матчи и результаты первого опроса всех игроков. Автоматически отправляется только один последний неивентовый матч с наибольшим ID из общей очереди. Остальные ID сохраняются в таблице `held_matches` и не отправляются при следующих запусках. Отдельный матч можно отправить вручную через `.venv/bin/python bot.py --resend-match ID`.
 

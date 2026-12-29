@@ -83,11 +83,6 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
     telegram_calls = []
     photo = io.BytesIO()
     Image.new("RGB", (240, 120), "#135cb5").save(photo, "PNG")
-    catalogs = {
-        "heroes": [{"id": 1, "name": "npc_dota_hero_antimage", "displayName": "Anti-Mage"}],
-        "items": [{"id": 1, "name": "item_blink", "displayName": "Blink Dagger"}],
-    }
-
     def respond(request):
         path = request.url.path
         if path.startswith("/apps/dota2/images/"):
@@ -103,8 +98,9 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
             return httpx.Response(200, json={"result": {"matches": [
                 {"match_id": mid} for mid in match_ids[:take]
             ]}})
-        if "GetHeroes" in path:
-            return httpx.Response(200, json={"result": catalogs})
+        if "GetPlayerSummaries" in path:
+            assert "76561197960265729" not in request.url.params["steamids"].split(",")
+            return httpx.Response(200, json={"response": {"players": []}})
         assert "GetMatchDetails" in path
         assert request.url.params["match_id"] == "11"
         fetches["match 11"] += 1
@@ -600,6 +596,11 @@ def test_steam_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, ma
     ]
 
     def respond(request):
+        if "GetPlayerSummaries" in request.url.path:
+            assert request.url.params["steamids"] == str(76561197960265728 + 9)
+            return httpx.Response(200, json={"response": {"players": [
+                {"steamid": request.url.params["steamids"], "personaname": "Enemy"}
+            ]}})
         assert request.url.path == "/IDOTA2Match_570/GetMatchDetails/v1/"
         assert request.url.params["match_id"] == str(match_id)
         assert request.url.params["include_persona_names"] == "1"
@@ -640,6 +641,7 @@ def test_steam_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, ma
         "Керри", "Мидер", "Офлейнер",
         "Саппорт", "Хард-саппорт",
     ]
+    assert cards[-1].name == "Enemy"
     assert cards[-1].role == "Роль неизвестна"
     assert [card.networth for card in cards] == [25340, 25840, 26340, 26840, 27340, None]
     assert [card.party_number for card in cards] == numbers
@@ -795,10 +797,6 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
 
     def transport(request):
         requests.append(request.url.path)
-        if "GetHeroes" in request.url.path:
-            return httpx.Response(200, json={"result": {"heroes": [
-                {"id": 63, "name": "npc_dota_hero_weaver", "localized_name": "Weaver"}
-            ]}})
         if request.url.path.endswith("/GetMatchHistory/v1/"):
             assert request.url.params["account_id"] == "7"
             assert request.url.params["matches_requested"] == "20"
@@ -831,7 +829,7 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
                 message["chat"]["id"] = -100
                 await menu.handle({"message": message})
                 assert requests == [
-                    "/IEconDOTA2_570/GetHeroes/v1/", "/IDOTA2Match_570/GetMatchHistory/v1/",
+                    "/IDOTA2Match_570/GetMatchHistory/v1/",
                     *(["/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/"] * 20),
                     "/apps/dota2/images/dota_react/heroes/weaver.png", "/bottest/sendPhoto",
                 ]
@@ -896,8 +894,6 @@ def mock_steam_pages(dota, pages, expected):
     details = {row["id"]: row for page in pages for row in page}
 
     async def request(method, **params):
-        if method == "GetHeroes":
-            return {"heroes": []}
         if method == "GetMatchDetails":
             mid = params["match_id"]
             return {**details[mid], "match_id": mid, "radiant_win": True, "players": [{}]}
@@ -1254,3 +1250,44 @@ def test_sequence_fallback_respects_steam_limits(status):
     else:
         assert asyncio.run(dota.match(42))["radiant_win"] is True
         assert calls == ["GetMatchHistoryBySequenceNum", "GetMatchDetails"]
+
+
+def test_local_hero_catalog_without_steam():
+    catalogs = asyncio.run(SteamDota(None, "test").catalogs())
+    assert len(catalogs.heroes) >= 128
+    for hero_id, name, asset in [
+        (39, "Queen of Pain", "queenofpain"),
+        (21, "Windranger", "windrunner"),
+        (120, "Pangolier", "pangolier"),
+    ]:
+        assert catalogs.hero_name(hero_id) == name
+        assert catalogs.hero_art(hero_id) == f"/apps/dota2/images/dota_react/heroes/{asset}.png"
+    assert catalogs.hero_name(99999) == "Герой #99999"
+    assert catalogs.hero_art(99999) is None
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_fill_nicknames_only_queries_missing_public_ids(status):
+    from bot import STEAM_ID_BASE
+    calls = []
+    players = [
+        {"account_id": 1, "personaname": "Known"}, {"account_id": 7}, {"account_id": 8},
+        {"account_id": 0}, {"account_id": 4294967295}, {},
+    ]
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.url.params["steamids"] == f"{STEAM_ID_BASE + 7},{STEAM_ID_BASE + 8}"
+        return httpx.Response(status, json={"response": {"players": [
+            {"steamid": str(STEAM_ID_BASE + 7), "personaname": "Guest"},
+        ]}})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await SteamDota(client, "test").fill_nicknames(players)
+
+    asyncio.run(scenario())
+    assert calls == ["/ISteamUser/GetPlayerSummaries/v2/"]
+    assert players[0]["personaname"] == "Known"
+    assert players[1].get("personaname") == ("Guest" if status == 200 else None)
+    assert all(not p.get("personaname") for p in players[2:])
