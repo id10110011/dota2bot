@@ -1142,3 +1142,84 @@ def test_check_steam_cli_without_telegram_or_database(tmp_path, monkeypatch, cap
     assert calls == ["/IDOTA2Match_570/GetMatchHistory/v1/", "/IDOTA2Match_570/GetMatchDetails/v1/"]
     assert capsys.readouterr().out.strip() == "Матч 8526162623 · Победа · Турбо · 20:04 · K/D/A 6 / 2 / 13"
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fallback_id", [501, 502])
+def test_steam_500_sequence_fallback_checks_match_id(monkeypatch, fallback_id):
+    from bot import ApiError
+
+    calls = []
+
+    async def sleep(delay):
+        assert delay > 0
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    def respond(request):
+        method = request.url.path.split("/")[-3]
+        params = request.url.params
+        calls.append(method)
+        if method == "GetMatchHistory":
+            return httpx.Response(200, json={"result": {"matches": [
+                {"match_id": 501, "match_seq_num": 9100000001}
+            ]}})
+        if method == "GetMatchDetails":
+            assert params["match_id"] == "501"
+            assert ("include_persona_names" in params) == (len(calls) == 2)
+            return httpx.Response(500)
+        assert method == "GetMatchHistoryBySequenceNum"
+        assert params["start_at_match_seq_num"] == "9100000001"
+        assert params["matches_requested"] == "1"
+        return httpx.Response(200, json={"result": {"matches": [{
+            "match_id": fallback_id, "radiant_win": False, "game_mode": 23,
+            "duration": 900, "players": [{"account_id": 7, "player_slot": 128}],
+        }]}})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            dota = SteamDota(client, "secret-key")
+            if fallback_id != 501:
+                with pytest.raises(ApiError, match="501") as error:
+                    await dota.history(7, None)
+                assert "secret-key" not in str(error.value)
+                return
+            assert await dota.history(7, None) == [501]
+            detail = await dota.match(501)
+            assert detail["duration_seconds"] == 900
+            assert detail["players"][0]["isRadiant"] is False
+
+    asyncio.run(scenario())
+    assert calls == ["GetMatchHistory", "GetMatchDetails", "GetMatchDetails", "GetMatchHistoryBySequenceNum"]
+
+
+@pytest.mark.parametrize("status", [500, 403, 429])
+def test_steam_details_retry_only_server_errors(monkeypatch, status):
+    from bot import ApiError
+    calls = []
+
+    async def sleep(delay):
+        assert delay > 0
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    def respond(request):
+        calls.append(request.url.params)
+        if len(calls) == 1:
+            return httpx.Response(status)
+        assert "include_persona_names" not in request.url.params
+        return httpx.Response(200, json={"result": {
+            "match_id": 42, "radiant_win": True, "players": [{"player_slot": 0}],
+        }})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            dota = SteamDota(client, "test")
+            if status == 500:
+                assert (await dota.match(42))["match_id"] == 42
+                assert len(calls) == 2
+            else:
+                with pytest.raises(ApiError, match=f"HTTP {status}"):
+                    await dota.match(42)
+                assert len(calls) == 1
+
+    asyncio.run(scenario())

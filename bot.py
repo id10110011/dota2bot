@@ -132,6 +132,7 @@ class SteamDota:
         self.key = key
         self._catalogs = None
         self._initial = {}
+        self._sequences = {}
 
     async def request(self, method, **params):
         interface = "IEconDOTA2_570" if method == "GetHeroes" else "IDOTA2Match_570"
@@ -164,6 +165,13 @@ class SteamDota:
                 return
             if "start_at_match_id" in params and ids[0] > params["start_at_match_id"]:
                 raise ApiError("Steam: история матчей не продвигается")
+            for row in rows:
+                sequence = row.get("match_seq_num")
+                if type(sequence) is int and sequence > 0:
+                    self._sequences[row["match_id"]] = sequence
+            # Keep recent lookups bounded even during long-running monitoring.
+            while len(self._sequences) > 2048:
+                self._sequences.pop(next(iter(self._sequences)))
             for mid in ids:
                 yield mid
             remaining = result.get("results_remaining")
@@ -208,10 +216,38 @@ class SteamDota:
                 break
         return matches
 
+    async def _details(self, match_id):
+        try:
+            return await self.request("GetMatchDetails", match_id=match_id, include_persona_names=1)
+        except ApiError as exc:
+            if exc.status not in (500, 502, 503, 504):
+                raise
+            LOG.warning("Матч %s: %s. Повтор без запроса имён", match_id, exc)
+
+        await asyncio.sleep(1)
+        try:
+            return await self.request("GetMatchDetails", match_id=match_id)
+        except ApiError as exc:
+            sequence = self._sequences.get(match_id)
+            if exc.status not in (500, 502, 503, 504) or sequence is None:
+                raise ApiError(f"Матч {match_id}: {exc}", status=exc.status) from None
+            LOG.warning("Матч %s: %s. Запрашиваю по номеру последовательности", match_id, exc)
+
+        result = await self.request(
+            "GetMatchHistoryBySequenceNum", start_at_match_seq_num=sequence, matches_requested=1,
+        )
+        # The sequence endpoint may skip unavailable matches and return the next one.
+        rows = result.get("matches")
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and row.get("match_id") == match_id:
+                    return row
+        raise ApiError(f"Steam GetMatchHistoryBySequenceNum: матч {match_id} не найден")
+
     async def match(self, match_id):
         if match_id in self._initial:
             return self._initial.pop(match_id)
-        match = await self.request("GetMatchDetails", match_id=match_id, include_persona_names=1)
+        match = await self._details(match_id)
         players = match.get("players")
         if (match.get("match_id") != match_id or type(match.get("radiant_win")) is not bool
                 or not isinstance(players, list) or not players
