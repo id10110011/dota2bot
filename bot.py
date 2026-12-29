@@ -344,10 +344,11 @@ class Telegram:
         self.url = f"https://api.telegram.org/bot{token}"
         self.chat_id = chat_id
 
-    async def send(self, message, photo=None, caption=None, *, quick_retry=True):
+    async def send(self, message, photo=None, caption=None, *, quick_retry=True, chat_id=None):
+        chat_id = self.chat_id if chat_id is None else chat_id
         if photo is not None:
             try:
-                data = {"chat_id": str(self.chat_id), "caption": message[:500]}
+                data = {"chat_id": str(chat_id), "caption": message[:500]}
                 if caption is not None:
                     data.update(caption=caption, parse_mode="HTML")
                 await self.request(
@@ -362,7 +363,7 @@ class Telegram:
                     raise
                 LOG.warning("Telegram отклонил карточку, пробую отправить текст: %s", exc)
         await self.request(
-            "sendMessage", quick_retry=quick_retry, json={"chat_id": self.chat_id, "text": message},
+            "sendMessage", quick_retry=quick_retry, json={"chat_id": chat_id, "text": message},
         )
         return "текст"
 
@@ -647,6 +648,15 @@ def open_database(path):
     db = sqlite3.connect(path)
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS extra_chats (
+            chat_id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS delivery_receipts (
+            event TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            PRIMARY KEY (event, chat_id)
+        );
         CREATE TABLE IF NOT EXISTS bot_settings (
             name TEXT PRIMARY KEY,
             value INTEGER NOT NULL
@@ -754,6 +764,41 @@ class Monitor:
     async def wait_for_next_poll(self, started):
         await wait_for_poll(started, lambda: self.interval, self.interval_changed)
 
+    def extra_chats(self):
+        return dict(self.db.execute("SELECT chat_id, title FROM extra_chats ORDER BY chat_id"))
+
+    def has_extra_chat(self, chat_id):
+        return self.db.execute("SELECT 1 FROM extra_chats WHERE chat_id = ?", (chat_id,)).fetchone() is not None
+
+    async def broadcast(self, event, *args, **kwargs):
+        # Record successful recipients until the caller commits the event.
+        delivered = {row[0] for row in self.db.execute(
+            "SELECT chat_id FROM delivery_receipts WHERE event = ?", (event,)
+        )}
+        extras = self.extra_chats()
+        if not extras and not delivered:
+            return await self.telegram.send(*args, **kwargs)
+        failure = None
+        for chat_id in dict.fromkeys([self.telegram.chat_id, *extras]):
+            if chat_id in delivered:
+                continue
+            if chat_id != self.telegram.chat_id and not self.has_extra_chat(chat_id):
+                continue
+            try:
+                await self.telegram.send(*args, chat_id=chat_id, **kwargs)
+            except ApiError as exc:
+                LOG.warning("Уведомление %s, чат %s: %s", event, chat_id, exc)
+                if chat_id != self.telegram.chat_id and exc.status in (400, 403):
+                    continue
+                if failure is None or exc.retry_after > failure.retry_after:
+                    failure = exc
+                continue
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO delivery_receipts VALUES (?, ?)", (event, chat_id))
+        if failure is not None:
+            raise failure
+        return "рассылка"
+
     async def check_ranks(self):
         for account in tuple(self.players):
             try:
@@ -763,18 +808,25 @@ class Monitor:
                 row = self.db.execute(
                     "SELECT rank FROM player_ranks WHERE account_id = ?", (account,)
                 ).fetchone()
+                # A reverted change must not leave receipts for a later promotion.
+                with self.db:
+                    self.db.execute(
+                        "DELETE FROM delivery_receipts WHERE event LIKE ? AND event != ?",
+                        (f"rank:{account}:%", f"rank:{account}:{rank}"),
+                    )
                 if row and row[0] == rank:
                     continue
                 if row:
                     old = row[0]
                     title = "📈 Повышение" if rank > old else "📉 Понижение"
-                    await self.telegram.send(
-                        f"{title} звания · {self.players[account]}\n"
+                    await self.broadcast(
+                        f"rank:{account}:{rank}", f"{title} звания · {self.players[account]}\n"
                         f"{rank_badge(old)[0]} → {rank_badge(rank)[0]}"
                     )
                 # Only acknowledge a change after Telegram accepts the message.
                 if account in self.players:
                     with self.db:
+                        self.db.execute("DELETE FROM delivery_receipts WHERE event LIKE ?", (f"rank:{account}:%",))
                         self.db.execute("INSERT OR REPLACE INTO player_ranks VALUES (?, ?)", (account, rank))
             except ApiError as exc:
                 LOG.warning("Звание игрока %s: %s", account, exc)
@@ -921,9 +973,9 @@ class Monitor:
         outbox = self.db.execute(query + " ORDER BY match_id, group_key", params).fetchall()
         retry_delay = None
         for match_id, key, body, photo, caption in outbox:
-            LOG.info("Матч %s: отправляю в чат %s", match_id, self.telegram.chat_id)
+            event = f"match:{match_id}:{key}"
             try:
-                kind = await self.telegram.send(body, photo, caption, quick_retry=False)
+                kind = await self.broadcast(event, body, photo, caption, quick_retry=False)
             except ApiError as exc:
                 LOG.warning("Отправка матча %s: %s", match_id, exc)
                 retry_delay = max(TELEGRAM_RETRY_SECONDS, exc.retry_after)
@@ -931,6 +983,7 @@ class Monitor:
                     continue
                 break
             with self.db:
+                self.db.execute("DELETE FROM delivery_receipts WHERE event = ?", (event,))
                 self.db.execute(
                     "UPDATE outbox SET sent = 1, photo = NULL WHERE match_id = ? AND group_key = ?",
                     (match_id, key),
@@ -996,6 +1049,10 @@ class SteamStatus:
         db = self.monitor.db
         with db:
             db.executemany(
+                "DELETE FROM delivery_receipts WHERE event = ?",
+                ((f"steam:{account}",) for account, playing in sessions.items() if not playing),
+            )
+            db.executemany(
                 "DELETE FROM notified_steam_sessions WHERE account_id = ?",
                 ((account,) for account, playing in sessions.items() if not playing),
             )
@@ -1005,12 +1062,13 @@ class SteamStatus:
             if not playing or name is None or account in notified:
                 continue
             try:
-                await self.monitor.telegram.send(f"🎮 {name} запустил Dota 2")
+                await self.monitor.broadcast(f"steam:{account}", f"🎮 {name} запустил Dota 2")
             except ApiError as exc:
                 LOG.warning("Уведомление Steam для %s: %s", account, exc)
                 continue
             if account in self.monitor.players:
                 with db:
+                    db.execute("DELETE FROM delivery_receipts WHERE event = ?", (f"steam:{account}",))
                     db.execute("INSERT OR IGNORE INTO notified_steam_sessions VALUES (?)", (account,))
 
     async def poll(self):
@@ -1054,7 +1112,7 @@ class AdminMenu:
         group_command = (
             command in {"/status", "/info", "/stratz", "/rank", "/today"}
             and chat.get("type") in {"group", "supergroup"}
-            and chat_id == self.status_chat_id
+            and (chat_id == self.status_chat_id or self.monitor.has_extra_chat(chat_id))
         )
         private_admin = (
             self.user_id is not None
@@ -1088,12 +1146,20 @@ class AdminMenu:
                 reply_markup={
                     "keyboard": [
                         [{"text": "/addplayer"}, {"text": "/removeplayer"}, {"text": "/players"}],
+                        [{"text": "/addchat"}, {"text": "/removechat"}, {"text": "/chats"}],
                         [{"text": "/rank"}, {"text": "/today"}],
                         [{"text": "/interval"}, {"text": "/status"}, {"text": "/statusinterval"}],
                     ],
                     "resize_keyboard": True,
                 },
             )
+        elif command == "/chats":
+            lines = [f"Основной чат: {self.telegram.chat_id}"]
+            lines.extend(f"{title} · {chat}" for chat, title in self.monitor.extra_chats().items()
+                         if chat != self.telegram.chat_id)
+            await self.reply_lines(lines)
+        elif command in {"/addchat", "/removechat"}:
+            await self.manage_chat(command, arguments.strip())
         elif command == "/players":
             players = self.monitor.players
             lines = [f"Отслеживается игроков: {len(players)}"]
@@ -1144,6 +1210,10 @@ class AdminMenu:
             with self.monitor.db:
                 self.monitor.db.execute("INSERT OR IGNORE INTO removed_players VALUES (?)", (account,))
                 self.monitor.db.execute("DELETE FROM admin_players WHERE account_id = ?", (account,))
+                self.monitor.db.execute(
+                    "DELETE FROM delivery_receipts WHERE event = ? OR event LIKE ?",
+                    (f"steam:{account}", f"rank:{account}:%"),
+                )
                 self.monitor.db.execute("DELETE FROM player_ranks WHERE account_id = ?", (account,))
                 self.monitor.db.execute("DELETE FROM checkpoints WHERE account_id = ?", (account,))
                 self.monitor.db.execute("DELETE FROM notified_steam_sessions WHERE account_id = ?", (account,))
@@ -1173,6 +1243,37 @@ class AdminMenu:
                 self.monitor.db.execute("INSERT INTO admin_players VALUES (?, ?)", (account, name))
             self.monitor.players[account] = name
             await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос покажет последний неивентовый матч.")
+
+    async def manage_chat(self, command, value):
+        if not re.fullmatch(r"-[1-9][0-9]{0,15}", value):
+            await self.reply(f"Укажите ID группы. Например, {command} -1001234567890")
+            return
+        chat_id = int(value)
+        if chat_id == self.telegram.chat_id:
+            await self.reply("Это основной чат. Его ID задаётся в CHAT_ID.")
+            return
+        db = self.monitor.db
+        if command == "/removechat":
+            with db:
+                removed = db.execute("DELETE FROM extra_chats WHERE chat_id = ?", (chat_id,)).rowcount
+                db.execute("DELETE FROM delivery_receipts WHERE chat_id = ?", (chat_id,))
+            await self.reply(f"Чат {chat_id} отключён." if removed else "Такого чата нет в рассылке.")
+            return
+        if self.monitor.has_extra_chat(chat_id):
+            await self.reply("Чат уже подключён.")
+            return
+        try:
+            chat = await self.telegram.request("getChat", json={"chat_id": chat_id})
+        except ApiError:
+            await self.reply("Не удалось открыть группу. Проверьте ID и добавьте бота в группу.")
+            return
+        if not isinstance(chat, dict) or chat.get("id") != chat_id or chat.get("type") not in {"group", "supergroup"}:
+            await self.reply("Укажите ID группы или супергруппы.")
+            return
+        title = " ".join((chat.get("title") or "Группа").split())
+        with db:
+            db.execute("INSERT INTO extra_chats VALUES (?, ?)", (chat_id, title))
+        await self.reply(f"Группа «{title}» ({chat_id}) подключена. Разрешите боту отправлять сообщения и фото.")
 
     async def reply_report(self, command, chat_id, topic):
         options = {"chat_id": chat_id}

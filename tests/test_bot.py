@@ -1193,3 +1193,112 @@ def test_group_report_photo_and_permissions(tmp_path, monkeypatch, command):
             assert not db.execute("SELECT * FROM checkpoints").fetchall()
 
     asyncio.run(scenario())
+
+
+def test_chat_management_is_private_and_persistent(tmp_path):
+    from bot import AdminMenu, ApiError
+
+    replies = []
+    lookups = []
+
+    class Chat:
+        chat_id = -100
+
+        async def request(self, method, json):
+            if method == "getChat":
+                lookups.append(json["chat_id"])
+                if json["chat_id"] == -404:
+                    raise ApiError("not found", 400)
+                return {"id": json["chat_id"], "type": "supergroup", "title": "Friends"}
+            assert method == "sendMessage"
+            replies.append(json)
+
+    def update(text, user=7, group=None):
+        chat = {"type": "private", "id": user} if group is None else {"type": "group", "id": group}
+        return {"message": {"text": text, "chat": chat, "from": {"id": user}}}
+
+    async def scenario():
+        path = tmp_path / "chats.sqlite3"
+        with closing(open_database(path)) as db:
+            monitor = Monitor(db, None, Chat(), {})
+            menu = AdminMenu(monitor.telegram, monitor, 7, status_chat_id=-100)
+            await menu.handle(update("/addchat -200", user=8))
+            await menu.handle(update("/addchat -200", group=-100))
+            assert not replies and not lookups
+            for value in ["123", "-100", "-404", "-200", "-200"]:
+                await menu.handle(update("/addchat " + value))
+            assert lookups == [-404, -200]
+            assert monitor.extra_chats() == {-200: "Friends"}
+            await menu.handle(update("/chats"))
+            assert "Friends" in replies[-1]["text"] and "-100" in replies[-1]["text"]
+        with closing(open_database(path)) as db:
+            monitor = Monitor(db, None, Chat(), {})
+            menu = AdminMenu(monitor.telegram, monitor, 7, status_chat_id=-100)
+            await menu.handle(update("/rank", group=-200))
+            assert replies[-1]["chat_id"] == -200
+            await menu.handle(update("/removechat -200", group=-200))
+            assert monitor.extra_chats() == {-200: "Friends"}
+            await menu.handle(update("/removechat -200"))
+            assert not monitor.extra_chats()
+            count = len(replies)
+            await menu.handle(update("/rank", group=-200))
+            assert len(replies) == count
+
+    asyncio.run(scenario())
+
+
+def test_multichat_retry_after_restart_only_sends_missing_photo(tmp_path):
+    calls = []
+
+    def respond(request):
+        assert request.url.path.endswith("/sendPhoto")
+        assert b"photo-bytes" in request.content
+        target = -200 if b"\r\n-200\r\n" in request.content else -100
+        calls.append(target)
+        if calls == [-100, -200]:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario():
+        path = tmp_path / "photos.sqlite3"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            telegram = Telegram(client, "test", -100)
+            with closing(open_database(path)) as db, db:
+                db.execute("INSERT INTO extra_chats VALUES (-200, 'Friends')")
+                db.execute("INSERT INTO outbox (match_id, group_key, body, photo) VALUES (9, 'match', 'GG', ?)",
+                           (b"photo-bytes",))
+                assert await Monitor(db, None, telegram, {}).deliver() == 15
+            with closing(open_database(path)) as db:
+                assert await Monitor(db, None, telegram, {}).deliver() is None
+                assert calls == [-100, -200, -200]
+                assert db.execute("SELECT sent, photo FROM outbox").fetchone() == (1, None)
+                assert not db.execute("SELECT * FROM delivery_receipts").fetchall()
+
+    asyncio.run(scenario())
+
+
+def test_rank_and_steam_alerts_reach_extra_chat(tmp_path):
+    from bot import SteamStatus
+    calls = []
+
+    class Dota:
+        async def current_rank(self, account):
+            return 52
+
+    def respond(request):
+        data = json.loads(request.content)
+        calls.append((data["chat_id"], data["text"]))
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with closing(open_database(tmp_path / "alerts.sqlite3")) as db:
+                db.execute("INSERT INTO extra_chats VALUES (-200, 'Friends')")
+                db.execute("INSERT INTO player_ranks VALUES (7, 51)")
+                monitor = Monitor(db, Dota(), Telegram(client, "test", -100), {7: "Name"})
+                await monitor.check_ranks()
+                await SteamStatus(client, "test", monitor).notify_sessions({7: True})
+        assert [chat for chat, text in calls] == [-100, -200, -100, -200]
+        assert "Повышение" in calls[1][1] and "запустил" in calls[3][1]
+
+    asyncio.run(scenario())
