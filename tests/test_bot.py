@@ -1291,3 +1291,51 @@ def test_fill_nicknames_only_queries_missing_public_ids(status):
     assert players[0]["personaname"] == "Known"
     assert players[1].get("personaname") == ("Guest" if status == 200 else None)
     assert all(not p.get("personaname") for p in players[2:])
+
+
+@pytest.mark.parametrize("global_hit", [True, False])
+def test_resend_finds_exact_sequence_after_restart(tmp_path, monkeypatch, global_hit):
+    mid = 9176349563
+    calls = []
+
+    def respond(request):
+        method = request.url.path.split("/")[-3]
+        calls.append(method)
+        params = request.url.params
+        if method == "GetMatchHistory":
+            assert params["start_at_match_id"] == str(mid)
+            assert params["matches_requested"] == "1"
+            if not global_hit and "account_id" not in params:
+                return httpx.Response(200, json={"result": {"matches": [
+                    {"match_id": mid - 1, "match_seq_num": 123}
+                ]}})
+            if not global_hit:
+                assert params["account_id"] == "7"
+            return httpx.Response(200, json={"result": {"matches": [
+                {"match_id": mid, "match_seq_num": 456}
+            ]}})
+        if method == "GetMatchHistoryBySequenceNum":
+            assert params["start_at_match_seq_num"] == "456"
+            return httpx.Response(200, json={"result": {"matches": [{
+                "match_id": mid, "radiant_win": True,
+                "players": [{**player(7, 0, None), "persona_name": "Guest"}],
+            }]}})
+        assert request.url.path.endswith("/sendPhoto")
+        return httpx.Response(200, json={"ok": True})
+
+    async def render(*args):
+        return b"photo"
+
+    monkeypatch.setattr("bot.render_card", render)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with closing(open_database(tmp_path / "replay.sqlite3")) as db:
+                monitor = Monitor(db, SteamDota(client, "test"), Telegram(client, "test", -1), {7: "Name"})
+                await monitor.replay(mid)
+                assert db.execute("SELECT match_id, sent FROM outbox").fetchall() == [(mid, 1)]
+                assert not db.execute("SELECT * FROM checkpoints").fetchall()
+
+    asyncio.run(scenario())
+    assert calls.count("GetMatchHistory") == (1 if global_hit else 2)
+    assert calls.count("GetMatchHistoryBySequenceNum") == 1

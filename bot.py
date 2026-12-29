@@ -165,6 +165,36 @@ class SteamDota:
             raise ApiError(f"Steam {method}: данные недоступны")
         return result
 
+    async def resolve_sequence(self, match_id, accounts):
+        """A standalone replay starts without the normal polling history."""
+        if match_id in self._sequences:
+            return
+        for account in (None, *accounts):
+            params = {"start_at_match_id": match_id, "matches_requested": 1}
+            if account is not None:
+                params["account_id"] = account
+            try:
+                result = await self.request("GetMatchHistory", **params)
+            except ApiError as exc:
+                if exc.status in (401, 403, 429):
+                    raise
+                LOG.warning("Поиск матча %s: %s", match_id, exc)
+                if exc.connection_failed or (account is not None and exc.status and exc.status >= 500):
+                    break
+                continue
+            rows = result.get("matches")
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict) or row.get("match_id") != match_id:
+                    continue
+                sequence = row.get("match_seq_num")
+                if type(sequence) is int and sequence > 0:
+                    self._sequences[match_id] = sequence
+                    LOG.info("Матч %s: найден номер последовательности %s", match_id, sequence)
+                    return
+        LOG.warning("Матч %s не найден в истории с номером последовательности. Пробую GetMatchDetails", match_id)
+
     async def match_ids(self, account_id, take):
         params = {"account_id": account_id, "matches_requested": take}
         while True:
@@ -860,6 +890,7 @@ class Monitor:
                 await asyncio.sleep(delay)
 
     async def replay(self, match_id, *, full_party=False):
+        await self.dota.resolve_sequence(match_id, self.players)
         self.catalogs = await self.dota.catalogs()
         await self.prepare(match_id, replay=True, full_party=full_party)
         if await self.deliver(match_id) is not None:
