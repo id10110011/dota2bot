@@ -799,15 +799,15 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
             return httpx.Response(200, json={"result": {"heroes": [
                 {"id": 63, "name": "npc_dota_hero_weaver", "localized_name": "Weaver"}
             ]}})
-        if "GetMatchHistory" in request.url.path:
+        if request.url.path.endswith("/GetMatchHistory/v1/"):
             assert request.url.params["account_id"] == "7"
             assert request.url.params["matches_requested"] == "20"
             return httpx.Response(200, json={"result": {"matches": [
-                {"match_id": mid} for mid in range(22, 2, -1)
+                {"match_id": mid, "match_seq_num": 9000 + mid} for mid in range(22, 2, -1)
             ]}})
-        if "GetMatchDetails" in request.url.path:
-            mid = int(request.url.params["match_id"])
-            return httpx.Response(200, json={"result": {**matches[mid - 1], "match_id": mid}})
+        if "GetMatchHistoryBySequenceNum" in request.url.path:
+            mid = int(request.url.params["start_at_match_seq_num"]) - 9000
+            return httpx.Response(200, json={"result": {"matches": [{**matches[mid - 1], "match_id": mid}]}})
         if request.url.path.endswith("/heroes/weaver.png"):
             return httpx.Response(200, content=picture.getvalue())
         assert request.url.path.endswith("/sendPhoto")
@@ -832,7 +832,7 @@ def test_group_info_sends_one_photo_with_twenty_recent_matches(
                 await menu.handle({"message": message})
                 assert requests == [
                     "/IEconDOTA2_570/GetHeroes/v1/", "/IDOTA2Match_570/GetMatchHistory/v1/",
-                    *(["/IDOTA2Match_570/GetMatchDetails/v1/"] * 20),
+                    *(["/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/"] * 20),
                     "/apps/dota2/images/dota_react/heroes/weaver.png", "/bottest/sendPhoto",
                 ]
                 assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
@@ -1123,7 +1123,7 @@ def test_check_steam_cli_without_telegram_or_database(tmp_path, monkeypatch, cap
         assert request.url.host == "api.steampowered.com"
         assert request.url.params["key"] == "test-key"
         calls.append(request.url.path)
-        if "GetMatchHistory" in request.url.path:
+        if request.url.path.endswith("/GetMatchHistory/v1/"):
             assert request.url.params["account_id"] == "7"
             return httpx.Response(200, json={"result": {
                 "status": 1, "results_remaining": 0, "matches": [{"match_id": 8526162623}],
@@ -1145,7 +1145,7 @@ def test_check_steam_cli_without_telegram_or_database(tmp_path, monkeypatch, cap
 
 
 @pytest.mark.parametrize("fallback_id", [501, 502])
-def test_steam_500_sequence_fallback_checks_match_id(monkeypatch, fallback_id):
+def test_steam_sequence_first_checks_match_id(monkeypatch, fallback_id):
     from bot import ApiError
 
     calls = []
@@ -1165,7 +1165,7 @@ def test_steam_500_sequence_fallback_checks_match_id(monkeypatch, fallback_id):
             ]}})
         if method == "GetMatchDetails":
             assert params["match_id"] == "501"
-            assert ("include_persona_names" in params) == (len(calls) == 2)
+            assert ("include_persona_names" in params) == (len(calls) == 3)
             return httpx.Response(500)
         assert method == "GetMatchHistoryBySequenceNum"
         assert params["start_at_match_seq_num"] == "9100000001"
@@ -1189,7 +1189,10 @@ def test_steam_500_sequence_fallback_checks_match_id(monkeypatch, fallback_id):
             assert detail["players"][0]["isRadiant"] is False
 
     asyncio.run(scenario())
-    assert calls == ["GetMatchHistory", "GetMatchDetails", "GetMatchDetails", "GetMatchHistoryBySequenceNum"]
+    expected = ["GetMatchHistory", "GetMatchHistoryBySequenceNum"]
+    if fallback_id != 501:
+        expected.extend(["GetMatchDetails", "GetMatchDetails"])
+    assert calls == expected
 
 
 @pytest.mark.parametrize("status", [500, 403, 429])
@@ -1223,3 +1226,31 @@ def test_steam_details_retry_only_server_errors(monkeypatch, status):
                 assert len(calls) == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [200, 500, 401, 403, 429])
+def test_sequence_fallback_respects_steam_limits(status):
+    from bot import ApiError
+
+    calls = []
+
+    async def request(method, **params):
+        calls.append(method)
+        if method == "GetMatchHistoryBySequenceNum":
+            if status != 200:
+                raise ApiError("Steam error", status)
+            return {"matches": [{"match_id": 42, "players": []}]}
+        assert params["match_id"] == 42
+        return {"match_id": 42, "radiant_win": True, "players": [{"player_slot": 0}]}
+
+    dota = SteamDota(None, "test")
+    dota._sequences[42] = 1234
+    dota.request = request
+    if status in (401, 403, 429):
+        with pytest.raises(ApiError) as error:
+            asyncio.run(dota.match(42))
+        assert error.value.status == status
+        assert calls == ["GetMatchHistoryBySequenceNum"]
+    else:
+        assert asyncio.run(dota.match(42))["radiant_win"] is True
+        assert calls == ["GetMatchHistoryBySequenceNum", "GetMatchDetails"]
