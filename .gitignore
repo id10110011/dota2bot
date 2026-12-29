@@ -6,3 +6,7 @@ __pycache__/
 
 .env
 /bot.sqlite3.backup
+
+.ruff_cache/
+.coverage
+*.sqlite3*

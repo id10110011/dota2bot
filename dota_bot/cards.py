@@ -3,20 +3,19 @@
 import asyncio
 import io
 import os
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-CDN = "https://cdn.cloudflare.steamstatic.com"
+from .artwork import load_artwork
+
 GPM_GOLD = "#f6ca63"
 GPM_LABEL = "#cfad6f"
 ROLE_BLUE = "#97c9e6"
 STATS_WHITE = "#f3f5ff"
 STATS_MUTED = "#a9b9de"
-ASSETS = Path(__file__).resolve().parent / "assets"
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
 RANK_ART = ASSETS / "ranks"
 RANKS = {
     1: ("Рекрут", "#a9b393"),
@@ -30,41 +29,13 @@ RANKS = {
 }
 
 
-@dataclass(frozen=True)
-class MatchHeader:
-    start: str
-    mode: str
-    duration: str | None
-
-    def summary(self):
-        title = f"{self.start} · {self.mode}"
-        return f"{title} · Длительность {self.duration}" if self.duration else title
-
-
-@dataclass(frozen=True)
-class PlayerCard:
-    name: str
-    hero: str
-    portrait: str | None
-    gpm: int | None
-    kda: str
-    slots: tuple[str | None, ...]
-    radiant: bool
-    display_name: str | None = None
-    party_number: int | None = None
-    tracked: bool = False
-    season_rank: int | None = None
-    role: str = ""
-    networth: int | None = None
-
-
 @lru_cache(maxsize=32)
 def font(size, bold=False):
     for family in (
         "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf",
-        os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts",
-                     "arialbd.ttf" if bold else "arial.ttf"),
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf" if bold
+        os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts", "arialbd.ttf" if bold else "arial.ttf"),
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+        if bold
         else "/System/Library/Fonts/Supplemental/Arial.ttf",
     ):
         try:
@@ -86,18 +57,6 @@ def fit(draw, text, size, width, bold=False):
     while text and draw.textlength(text + "…", font=face) > width:
         text = text[:-1]
     return text + "…", face
-
-
-async def artwork(client, path):
-    if not isinstance(path, str) or not path.startswith("/apps/dota2/images/"):
-        return None
-    try:
-        response = await client.get(CDN + path, timeout=8)
-        response.raise_for_status()
-        with Image.open(io.BytesIO(response.content)) as source:
-            return source.convert("RGB")
-    except (httpx.HTTPError, OSError, ValueError, Image.DecompressionBombError):
-        return None
 
 
 def rank_badge(rank):
@@ -133,8 +92,12 @@ def rank_medal(rank):
 def draw_rank_badge(draw, x, y, rank):
     _, color, symbol = rank_badge(rank)
     outline = (
-        (x, y + 6), (x + 17, y), (x + 34, y + 6), (x + 34, y + 24),
-        (x + 17, y + 36), (x, y + 24),
+        (x, y + 6),
+        (x + 17, y),
+        (x + 34, y + 6),
+        (x + 34, y + 24),
+        (x + 17, y + 36),
+        (x, y + 24),
     )
     draw.polygon(outline, fill="#131b30", outline=color, width=2)
     draw.text((x + 17, y + 17), symbol, anchor="mm", font=font(17, True), fill=color)
@@ -142,8 +105,7 @@ def draw_rank_badge(draw, x, y, rank):
 
 def draw_networth(draw, x, y, networth):
     for offset in (4, 0, -4):
-        draw.ellipse((x, y + offset - 3, x + 20, y + offset + 3),
-                     fill=GPM_GOLD, outline="#a87431", width=1)
+        draw.ellipse((x, y + offset - 3, x + 20, y + offset + 3), fill=GPM_GOLD, outline="#a87431", width=1)
     amount = f"{networth:,}".replace(",", " ") if type(networth) is int else "—"
     draw.text((x + 29, y), amount, anchor="lm", font=display_font(27), fill=GPM_GOLD)
 
@@ -171,9 +133,12 @@ def team_rows(team):
 
 
 async def render_card(client, radiant_win, match_header, players):
-    paths = dict.fromkeys(path for p in players for path in (p.portrait, *p.slots) if path)
-    results = await asyncio.gather(*(artwork(client, path) for path in paths))
-    assets = dict(zip(paths, results, strict=True))
+    paths = (path for p in players for path in (p.portrait, *p.slots) if path)
+    assets = await load_artwork(client, paths)
+    return await asyncio.to_thread(_draw_match, radiant_win, match_header, players, assets)
+
+
+def _draw_match(radiant_win, match_header, players, assets):
     teams = [team_rows(p for p in players if p.radiant == side) for side in (True, False)]
     panel, header, row = 860, 132, 278
     width, height = panel * 2, header + row * max(map(len, teams)) + 18
@@ -183,15 +148,19 @@ async def render_card(client, radiant_win, match_header, players):
     draw.rectangle((0, 0, width, 8), fill=colors[0 if radiant_win else 1])
     draw.text((36, 39), match_header.start, anchor="lm", font=font(21), fill=STATS_MUTED)
     mode_color = {
-        "Рейтинг": GPM_GOLD, "Турбо": "#85e0f6", "Ивент": "#d2afff",
+        "Рейтинг": GPM_GOLD,
+        "Турбо": "#85e0f6",
+        "Ивент": "#d2afff",
         "Без рейтинга": "#b9c9ed",
     }.get(match_header.mode, STATS_MUTED)
     labels = [(match_header.mode, display_font(30), mode_color)]
     if match_header.duration:
-        labels.extend([
-            ("  ·  ", font(23), STATS_MUTED),
-            (match_header.duration, display_font(29), STATS_WHITE),
-        ])
+        labels.extend(
+            [
+                ("  ·  ", font(23), STATS_MUTED),
+                (match_header.duration, display_font(29), STATS_WHITE),
+            ]
+        )
     widths = [draw.textlength(label, font=face) for label, face, _ in labels]
     x = (width - sum(widths)) / 2
     for (label, face, color), label_width in zip(labels, widths, strict=True):
@@ -205,8 +174,7 @@ async def render_card(client, radiant_win, match_header, players):
         else:
             draw.rectangle((x, y, x + w - 1, y + h - 1), fill="#26314c")
             if label:
-                draw.text((x + w // 2, y + h // 2), label, anchor="mm",
-                          font=font(18), fill="#9baac8")
+                draw.text((x + w // 2, y + h // 2), label, anchor="mm", font=font(18), fill="#9baac8")
 
     party_colors = ("#ffce80", "#c5a5ff", "#7ee1ff", "#ffaacc", "#d0e786")
     for team_index, team in enumerate(teams):
@@ -221,21 +189,27 @@ async def render_card(client, radiant_win, match_header, players):
                 continue
             top = header + index * row
             draw.rounded_rectangle(
-                (x0 + 22, top, x0 + 838, top + row - 12), radius=20, fill="#1a223a",
-                outline=accent if player.tracked else None, width=2,
+                (x0 + 22, top, x0 + 838, top + row - 12),
+                radius=20,
+                fill="#1a223a",
+                outline=accent if player.tracked else None,
+                width=2,
             )
             name_limit = 220 if player.display_name else 428
             has_nickname = bool(player.display_name) or not player.tracked
             name, face = fit(draw, player.name, 32, name_limit, bold=has_nickname)
-            draw.text((x0 + 42, top + 36), name, anchor="lm", font=face,
-                      fill=accent if has_nickname else "#f3f5ff")
+            draw.text(
+                (x0 + 42, top + 36), name, anchor="lm", font=face, fill=accent if has_nickname else "#f3f5ff"
+            )
             if player.display_name:
                 name_width = draw.textlength(name, font=face)
                 display, display_face = fit(draw, player.display_name, 29, 428 - name_width - 15)
-                draw.text((x0 + 57 + name_width, top + 36), display, anchor="lm",
-                          font=display_face, fill="#f3f5ff")
+                draw.text(
+                    (x0 + 57 + name_width, top + 36), display, anchor="lm", font=display_face, fill="#f3f5ff"
+                )
             hero, face = fit(draw, player.hero, 25, 315)
-            draw.text((x0 + 42, top + 84), hero, anchor="lm", font=face, fill="#a9b9de")
+            hero_y = top + (84 if player.role else 101)
+            draw.text((x0 + 42, hero_y), hero, anchor="lm", font=face, fill="#a9b9de")
             if player.role:
                 role, role_face = fit(draw, player.role, 20, 315, bold=True)
                 draw.text((x0 + 42, top + 119), role, anchor="lm", font=role_face, fill=ROLE_BLUE)
@@ -259,10 +233,19 @@ async def render_card(client, radiant_win, match_header, players):
             if player.party_number is not None:
                 party_color = party_colors[(player.party_number - 1) % len(party_colors)]
                 badge_right = x0 + 820
-                draw.ellipse((badge_right - 42, marker_bottom - 42, badge_right, marker_bottom),
-                             fill="#101426", outline=party_color, width=2)
-                draw.text((badge_right - 21, marker_bottom - 21), str(player.party_number),
-                          anchor="mm", font=font(22, True), fill=party_color)
+                draw.ellipse(
+                    (badge_right - 42, marker_bottom - 42, badge_right, marker_bottom),
+                    fill="#101426",
+                    outline=party_color,
+                    width=2,
+                )
+                draw.text(
+                    (badge_right - 21, marker_bottom - 21),
+                    str(player.party_number),
+                    anchor="mm",
+                    font=font(22, True),
+                    fill=party_color,
+                )
             tile(x0 + 488, top + 15, 332, 122, player.portrait, "Нет портрета")
             for slot, path in enumerate(player.slots):
                 if slot < 6:
@@ -279,22 +262,12 @@ async def render_card(client, radiant_win, match_header, players):
     return output.getvalue()
 
 
-@dataclass(frozen=True)
-class HistoryRow:
-    hero: str
-    portrait: str | None
-    role: str
-    won: bool | None
-    kda: str
-    impact: int | None
-    mode: str
-    duration: str
-    start: str
-
-
 async def render_history(client, name, rows):
-    paths = sorted({row.portrait for row in rows if row.portrait})
-    portraits = dict(zip(paths, await asyncio.gather(*(artwork(client, path) for path in paths))))
+    portraits = await load_artwork(client, (row.portrait for row in rows if row.portrait))
+    return await asyncio.to_thread(_draw_history, name, rows, portraits)
+
+
+def _draw_history(name, rows, portraits):
     width, header, row_height = 1024, 134, 68
     image = Image.new("RGB", (width, header + row_height * len(rows) + 10), "#101523")
     draw = ImageDraw.Draw(image)
@@ -309,28 +282,39 @@ async def render_history(client, name, rows):
 
     mode_x = 716
     columns = (
-        (24, "Герой и роль", "lm"), (343, "Итог", "lm"), (454, "K/D/A", "lm"),
-        (562, "IMP", "lm"), (mode_x, "Режим", "mm"), (995, "Длительность / дата", "rm"),
+        (24, "Герой и роль" if any(row.role for row in rows) else "Герой", "lm"),
+        (343, "Итог", "lm"),
+        (454, "K/D/A", "lm"),
+        (562, "IMP", "lm"),
+        (mode_x, "Режим", "mm"),
+        (995, "Длительность / дата", "rm"),
     )
     for x, label, anchor in columns:
         draw.text((x, 115), label, anchor=anchor, font=font(15, True), fill=STATS_MUTED)
     for index, row in enumerate(rows):
         top = header + index * row_height
         middle = top + row_height // 2
-        draw.rounded_rectangle((14, top, width - 14, top + row_height - 4), radius=9,
-                               fill="#1b2336" if index % 2 == 0 else "#171e2e")
+        draw.rounded_rectangle(
+            (14, top, width - 14, top + row_height - 4),
+            radius=9,
+            fill="#1b2336" if index % 2 == 0 else "#171e2e",
+        )
         draw.rounded_rectangle((24, top + 8, 111, top + 55), radius=5, fill="#29344d")
         portrait = portraits.get(row.portrait)
         if portrait is not None:
             image.paste(ImageOps.fit(portrait, (88, 48), Image.Resampling.LANCZOS), (24, top + 8))
         hero, face = fit(draw, row.hero, 19, 196, True)
-        draw.text((125, middle - 13), hero, anchor="lm", fill=STATS_WHITE, font=face)
-        role, face = fit(draw, row.role, 16, 196)
-        draw.text((125, middle + 12), role, anchor="lm", fill=STATS_MUTED, font=face)
+        hero_y = middle - 13 if row.role else middle
+        draw.text((125, hero_y), hero, anchor="lm", fill=STATS_WHITE, font=face)
+        if row.role:
+            role, face = fit(draw, row.role, 16, 196)
+            draw.text((125, middle + 12), role, anchor="lm", fill=STATS_MUTED, font=face)
         result, background, color = (
-            ("Победа", "#193a34", "#83ebc7") if row.won is True else
-            ("Поражение", "#462630", "#ff9aa9") if row.won is False else
-            ("—", "#29344d", STATS_MUTED)
+            ("Победа", "#193a34", "#83ebc7")
+            if row.won is True
+            else ("Поражение", "#462630", "#ff9aa9")
+            if row.won is False
+            else ("—", "#29344d", STATS_MUTED)
         )
         draw.rounded_rectangle((327, middle - 17, 430, middle + 16), radius=8, fill=background)
         draw.text((378, middle), result, anchor="mm", fill=color, font=font(14, True))
@@ -339,8 +323,13 @@ async def render_history(client, name, rows):
         impact = row.impact
         if type(impact) is int:
             color = "#c69bff" if impact > 0 else "#ff9aa9" if impact < 0 else STATS_MUTED
-            draw.text((577, middle - 9), f"{impact:+d}" if impact else "0",
-                      anchor="mm", fill=color, font=font(16, True))
+            draw.text(
+                (577, middle - 9),
+                f"{impact:+d}" if impact else "0",
+                anchor="mm",
+                fill=color,
+                font=font(16, True),
+            )
             draw.rectangle((538, middle + 10, 616, middle + 14), fill="#30394c")
             end = 577 + round(max(-50, min(50, impact)) * 39 / 50)
             draw.rectangle((min(577, end), middle + 10, max(577, end), middle + 14), fill=color)
@@ -376,8 +365,9 @@ def render_report(rows, *, day=None, offset=0):
     for i, (name, value) in enumerate(rows):
         top = header + step * i
         y = top + 38
-        draw.rounded_rectangle((14, top, width - 14, top + 76), radius=10,
-                               fill="#1b2336" if i % 2 == 0 else "#171e2e")
+        draw.rounded_rectangle(
+            (14, top, width - 14, top + 76), radius=10, fill="#1b2336" if i % 2 == 0 else "#171e2e"
+        )
         draw.text((36, y), str(offset + i + 1), font=font(19), fill=accent, anchor="lm")
         label, face = fit(draw, name, 22, 370 if ranks else 320, True)
         draw.text((86, y), label, font=face, fill=STATS_WHITE, anchor="lm")
@@ -393,8 +383,12 @@ def render_report(rows, *, day=None, offset=0):
         else:
             games, wins, losses = value
             rate = f"{wins / games:.0%}" if games and wins + losses == games else "—"
-            for x, stat, color in [(456, games, STATS_WHITE), (584, wins, "#83ebc7"),
-                                   (733, losses, "#ff9aa9"), (882, rate, STATS_WHITE)]:
+            for x, stat, color in [
+                (456, games, STATS_WHITE),
+                (584, wins, "#83ebc7"),
+                (733, losses, "#ff9aa9"),
+                (882, rate, STATS_WHITE),
+            ]:
                 draw.text((x, y), str(stat), font=font(22, True), fill=color, anchor="mm")
     output = io.BytesIO()
     image.save(output, "PNG")

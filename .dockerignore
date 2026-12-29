@@ -2,6 +2,8 @@
 !Dockerfile
 !requirements.txt
 !bot.py
-!cards.py
+!dota_bot/
+!dota_bot/**
+**/__pycache__/
 !assets/
 !assets/**

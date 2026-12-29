@@ -1,0 +1,260 @@
+import asyncio
+import io
+import json
+from contextlib import closing
+
+import httpx
+import pytest
+from PIL import Image
+
+from dota_bot.cards import ROLE_ORDER, rank_badge, rank_medal, render_history, team_rows
+from dota_bot.matches import history_row, match_type, notifications
+from dota_bot.models import Catalogs, HistoryRow, PlayerCard
+from dota_bot.schema import open_database
+from dota_bot.stratz import Stratz
+
+from .helpers import make_monitor, player
+
+
+@pytest.mark.parametrize(
+    ("game_mode", "lobby_type", "label"),
+    [
+        (23, 0, "Турбо"),
+        (22, 7, "Рейтинг"),
+        (22, 0, "Без рейтинга"),
+        (19, 0, "Ивент"),
+        (22, 12, "Ивент"),
+        ("ALL_PICK_RANKED", "RANKED", "Рейтинг"),
+        ("ALL_PICK", "UNRANKED", "Без рейтинга"),
+        ("TURBO", "UNRANKED", "Турбо"),
+        ("THE_DIRETIDE", "UNRANKED", "Ивент"),
+        ("ALL_PICK", "EVENT", "Ивент"),
+        ("UNKNOWN", "UNKNOWN", "Тип матча неизвестен"),
+    ],
+)
+def test_match_type(game_mode, lobby_type, label):
+    assert match_type({"game_mode": game_mode, "lobby_type": lobby_type}) == label
+
+
+def test_combines_teammates_even_if_party_unknown_and_separates_opposing_teams():
+    match = {
+        "match_id": 10,
+        "radiant_win": False,
+        "players": [
+            player(1, 0, None),
+            player(2, 1, None),
+            player(3, 2, 9),
+            player(4, 128, 9),
+        ],
+    }
+    names = {1: "A", 2: "B", 3: "C", 4: "D"}
+    [(_, _, _, _, cards, caption)] = notifications(match, names, Catalogs({}, {}, {}))
+    assert [(card.radiant, card.party_number) for card in cards] == [
+        (True, None),
+        (True, None),
+        (True, 1),
+        (False, 2),
+    ]
+    assert "<b>C</b> · поражение" in caption
+    assert "<b>D</b> · победа" in caption
+
+
+def test_card_subtitle_and_player_label_with_missing_fields():
+    match = {
+        "match_id": 60,
+        "radiant_win": False,
+        "game_mode": 23,
+        "lobby_type": 0,
+        "players": [{**player(1, 0, None), "personaname": " ", "name": "Alias"}],
+    }
+    _, body, won, subtitle, cards, caption = next(notifications(match, {1: "Игрок"}, Catalogs({}, {}, {})))
+    assert not won
+    assert subtitle.summary().startswith("Время начала неизвестно · Турбо")
+    assert "60" not in subtitle.summary()
+    assert cards[0].name == "Alias"
+    assert cards[0].display_name == "Игрок"
+    assert caption == "🔻 Поражение\n🎮 Alias  <b>Игрок</b>\n🕒 Время начала неизвестно"
+    assert "600 GPM" in body
+
+
+def test_card_includes_untracked_party_members_by_nickname_only():
+    match = {
+        "match_id": 60,
+        "radiant_win": True,
+        "game_mode": 23,
+        "lobby_type": 0,
+        "players": [
+            {**player(1, 0, 7), "personaname": "Danya"},
+            {**player(2, 1, 7), "personaname": "Sasha"},
+            {**player(3, 2, 7), "personaname": "Guest"},
+            {**player(4, 3, None), "personaname": "Random"},
+            {**player(5, 128, 7), "personaname": "Enemy"},
+        ],
+    }
+    [(key, body, won, subtitle, cards, caption)] = notifications(
+        match, {1: "Данек", 2: "Саша"}, Catalogs({}, {}, {})
+    )
+    assert key == "match"
+    assert won
+    assert [(card.name, card.display_name, card.party_number) for card in cards] == [
+        ("Danya", "Данек", 1),
+        ("Sasha", "Саша", 1),
+        ("Guest", None, 1),
+        ("Random", None, None),
+        ("Enemy", None, 2),
+    ]
+    assert "Guest" not in caption
+    assert "Guest" not in body
+    assert "Danya  <b>Данек</b>" in caption
+    assert "Sasha  <b>Саша</b>" in caption
+
+
+@pytest.mark.parametrize(
+    ("party", "manual", "numbers"),
+    [
+        (0, False, [1, 1, 1, 1, 1, 2]),
+        (None, True, [1, 1, 1, 1, 1, None]),
+        (None, False, [None] * 6),
+    ],
+)
+def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, manual, numbers):
+
+    rendered = []
+    match_id = 8526162623
+    players = {1: "Данек", 2: "Никитос"}
+    role_data = [
+        {"position": "POSITION_1", "role": "CORE", "lane": "MID_LANE"},
+        {"position": "UNKNOWN", "role": "CORE", "lane": "MID_LANE"},
+        {"role": 0, "lane": 3},
+        {"position": "UNKNOWN", "role": "UNKNOWN", "roleBasic": "LIGHT_SUPPORT"},
+        {"position": "POSITION_5"},
+    ]
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert "party_id: partyId" in body["query"]
+        assert "duration_seconds: durationSeconds" in body["query"]
+        assert "position role roleBasic lane networth" in body["query"]
+        assert body["variables"]["id"] == match_id
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "match": {
+                        "match_id": match_id,
+                        "radiant_win": True,
+                        "duration_seconds": 2254,
+                        "players": [
+                            {
+                                **player(index + 1, index, party),
+                                "isRadiant": True,
+                                "steamAccount": {"name": f"Nick{index + 1}", "seasonRank": 34 + index},
+                                **role_data[index],
+                                "networth": 25340 + index * 500,
+                            }
+                            for index in range(5)
+                        ]
+                        + [{**player(9, 5, party), "isRadiant": False}],
+                    }
+                }
+            },
+        )
+
+    async def render(client, won, subtitle, cards):
+        rendered.append((subtitle, cards))
+        return b"photo"
+
+    monkeypatch.setattr("dota_bot.monitor.render_card", render)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with closing(open_database(tmp_path / "party.sqlite3")) as db:
+                monitor = make_monitor(db, Stratz(client, "test-stratz-token"), None, players)
+                monitor.catalogs = Catalogs({}, {}, {})
+                await monitor.prepare(match_id, replay=manual, full_party=manual)
+                [(caption,)] = db.execute("SELECT caption FROM outbox").fetchall()
+                assert "Данек" in caption and "Никитос" in caption
+                assert "Nick3" not in caption
+
+    asyncio.run(scenario())
+    [(subtitle, cards)] = rendered
+    assert subtitle.duration == "37:34"
+    assert [card.role for card in cards[:5]] == [
+        "Керри",
+        "Мидер",
+        "Офлейнер",
+        "Саппорт",
+        "Хард-саппорт",
+    ]
+    assert cards[-1].role == ""
+    assert [card.networth for card in cards] == [25340, 25840, 26340, 26840, 27340, None]
+    assert [card.party_number for card in cards] == numbers
+    assert [card.season_rank for card in cards] == [34, 35, 36, 37, 38, None]
+    assert [card.name for card in cards[2:5]] == ["Nick3", "Nick4", "Nick5"]
+
+
+@pytest.mark.parametrize(
+    ("rank", "label"),
+    [
+        (34, "Рыцарь 4"),
+        (62, "Властелин 2"),
+        (80, "Титан"),
+        (None, "Звание неизвестно"),
+        (0, "Звание неизвестно"),
+    ],
+)
+def test_rank_badge_uses_individual_season_tier(rank, label):
+
+    assert rank_badge(rank)[0] == label
+
+
+def test_rank_medals_combine_original_tier_and_star_assets():
+
+    herald = rank_medal(11)
+    knight_one = rank_medal(31)
+    knight_four = rank_medal(34)
+    assert all(
+        medal is not None and medal.mode == "RGBA"
+        for medal in (herald, knight_one, knight_four, rank_medal(80), rank_medal(None))
+    )
+    assert knight_one.tobytes() != knight_four.tobytes()
+    assert herald.tobytes() != knight_one.tobytes()
+    assert knight_four.getchannel("A").getextrema() == (0, 255)
+
+
+@pytest.mark.parametrize(
+    ("results", "accent"),
+    [
+        ([True, False, False], (255, 118, 138)),
+        ([True, False, None], (120, 219, 195)),
+        ([True, True, False], (120, 219, 195)),
+    ],
+)
+def test_history_card_accent_uses_win_rate(results, accent):
+
+    rows = [
+        HistoryRow("Weaver", None, "Мидер", won, "1 / 2 / 3", 0, "Рейтинг", "37:58", "13.10.2025 23:31")
+        for won in results
+    ]
+    photo = asyncio.run(render_history(None, "Данек", rows))
+    with Image.open(io.BytesIO(photo)) as image:
+        assert image.getpixel((512, 2)) == accent
+
+
+def test_card_role_rows_keep_both_sides_aligned():
+
+    def card(role, side):
+        return PlayerCard(role, "Hero", None, None, "", (), side, role=role)
+
+    for side, order in [(True, [3, 0, 4, 2, 1]), (False, [1, 4, 0, 3, 2])]:
+        rows = team_rows([card(ROLE_ORDER[i], side) for i in order])
+        assert [p.role for p in rows] == list(ROLE_ORDER)
+    partial = [card("Мидер", True), card("Хард-саппорт", True)]
+    assert team_rows(partial) == [None, partial[0], None, None, partial[1]]
+    extra = [card("Мидер", True), card("Кор", True)]
+    assert team_rows(partial + extra) == [extra[0], partial[0], extra[1], None, partial[1]]
+
+
+def test_unknown_role_is_omitted_in_history():
+    assert history_row({}, 7).role == ""
+    assert history_row({"players": [{"account_id": 7, "role": "UNKNOWN"}]}, 7).role == ""
