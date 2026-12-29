@@ -148,11 +148,33 @@ def draw_networth(draw, x, y, networth):
     draw.text((x + 29, y), amount, anchor="lm", font=display_font(27), fill=GPM_GOLD)
 
 
+ROLE_ORDER = ("Керри", "Мидер", "Офлейнер", "Саппорт", "Хард-саппорт")
+
+
+def team_rows(team):
+    """Reserve known positions first, then fill gaps in player-slot order."""
+    rows = [None] * len(ROLE_ORDER)
+    remaining = []
+    for player in team:
+        if player.role in ROLE_ORDER:
+            index = ROLE_ORDER.index(player.role)
+            if rows[index] is None:
+                rows[index] = player
+                continue
+        remaining.append(player)
+    extras = iter(remaining)
+    rows = [player or next(extras, None) for player in rows]
+    rows.extend(extras)
+    while rows and rows[-1] is None:
+        rows.pop()
+    return rows
+
+
 async def render_card(client, radiant_win, match_header, players):
     paths = dict.fromkeys(path for p in players for path in (p.portrait, *p.slots) if path)
     results = await asyncio.gather(*(artwork(client, path) for path in paths))
     assets = dict(zip(paths, results, strict=True))
-    teams = ([p for p in players if p.radiant], [p for p in players if not p.radiant])
+    teams = [team_rows(p for p in players if p.radiant == side) for side in (True, False)]
     panel, header, row = 860, 132, 278
     width, height = panel * 2, header + row * max(map(len, teams)) + 18
     colors = ("#68e7bd", "#ff818e")
@@ -195,6 +217,8 @@ async def render_card(client, radiant_win, match_header, players):
             draw.text((x0 + panel // 2, 91), title, anchor="mm", font=display_font(39), fill=accent)
         draw.line((x0 + 34, 116, x0 + panel - 28, 116), fill=accent, width=2)
         for index, player in enumerate(team):
+            if player is None:
+                continue
             top = header + index * row
             draw.rounded_rectangle(
                 (x0 + 22, top, x0 + 838, top + row - 12), radius=20, fill="#1a223a",

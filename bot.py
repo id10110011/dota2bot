@@ -154,12 +154,12 @@ class Stratz:
 
     async def history(self, account_id, checkpoint):
         found = []
-        limit = 1 if checkpoint is None else PAGE_SIZE
+        limit = 1 if not checkpoint else PAGE_SIZE
         pagination = {"take": limit}
         while True:
             data = await self.query(
                 """query PlayerMatches($id: Long!, $page: PlayerMatchesRequestType!) {
-                     player(steamAccountId: $id) { matches(request: $page) { id } }
+                     player(steamAccountId: $id) { matches(request: $page) { id game_mode: gameMode lobby_type: lobbyType } }
                    }""",
                 id=account_id, page=pagination,
             )
@@ -172,12 +172,21 @@ class Stratz:
                 raise ApiError("STRATZ: история матчей аккаунта недоступна")
             ids = [row["id"] for row in page]
             if ids != sorted(set(ids), reverse=True) or (
-                ids and found and ids[0] >= found[-1]
+                ids and "before" in pagination and ids[0] >= pagination["before"]
             ):
                 raise ApiError("STRATZ: неожиданный порядок матчей в истории")
-            newer = ids if checkpoint is None else [match_id for match_id in ids if match_id > checkpoint]
+            if not checkpoint:
+                for row in page:
+                    if not is_event(row):
+                        return [row["id"]]
+                if len(ids) < limit:
+                    return []
+                limit = PAGE_SIZE
+                pagination = {"take": limit, "before": ids[-1]}
+                continue
+            newer = [match_id for match_id in ids if match_id > checkpoint]
             found.extend(newer)
-            if checkpoint is None or len(ids) < limit or len(newer) < len(ids):
+            if len(ids) < limit or len(newer) < len(ids):
                 return found
             pagination["before"] = ids[-1]
 
@@ -628,6 +637,7 @@ def open_database(path):
             account_id INTEGER PRIMARY KEY,
             match_id INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS held_matches (match_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS matches (
             match_id INTEGER PRIMARY KEY,
             processed INTEGER NOT NULL DEFAULT 0
@@ -656,6 +666,24 @@ def open_database(path):
                 WHERE sent = 0 AND caption IS NOT NULL
             """)
             db.execute("PRAGMA user_version = 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+        # Legacy queues have no account IDs. Keep checkpoint matches deliverable
+        # and retain the other records for manual recovery after a history flood.
+        with db:
+            db.execute("""
+                WITH pending AS (
+                    SELECT match_id FROM matches WHERE processed = 0
+                    UNION SELECT match_id FROM outbox WHERE sent = 0
+                )
+                INSERT OR IGNORE INTO held_matches
+                SELECT match_id FROM pending
+                WHERE (SELECT COUNT(*) FROM pending) > 50
+                  AND match_id NOT IN (SELECT match_id FROM checkpoints)
+            """)
+            count = db.execute("SELECT changes()").fetchone()[0]
+            if count:
+                LOG.warning("Приостановлена отправка старой очереди: %s матчей", count)
+            db.execute("PRAGMA user_version = 2")
     return db
 
 
@@ -701,6 +729,7 @@ class Monitor:
         self.interval = read_interval(db, "poll_seconds", interval)
         self.interval_changed = asyncio.Event()
         self.outbox_ready = asyncio.Event()
+        self.polled = set()
 
     def set_interval(self, seconds):
         save_interval(self.db, "poll_seconds", seconds)
@@ -714,29 +743,27 @@ class Monitor:
         row = self.db.execute(
             "SELECT match_id FROM checkpoints WHERE account_id = ?", (account,)
         ).fetchone()
-        checkpoint = row[0] if row else None
-        found = await self.dota.history(account, checkpoint)
-        if account not in self.players or (not found and checkpoint is not None):
+        checkpoint = row[0] if row else 0
+        # A first poll (including after restart) must never backfill history.
+        cursor = checkpoint if account in self.polled and checkpoint > 0 else None
+        found = await self.dota.history(account, cursor)
+        if account not in self.players or not found:
             return
-
+        self.polled.add(account)
+        newer = [mid for mid in found if mid > checkpoint]
+        if not newer:
+            return
         with self.db:
-            if checkpoint is not None:
-                queued = self.db.executemany(
-                    "INSERT OR IGNORE INTO matches (match_id) VALUES (?)",
-                    ((match_id,) for match_id in found),
-                ).rowcount
+            queued = self.db.executemany(
+                "INSERT OR IGNORE INTO matches (match_id) VALUES (?)",
+                ((mid,) for mid in newer),
+            ).rowcount
             self.db.execute(
                 """INSERT INTO checkpoints VALUES (?, ?)
                    ON CONFLICT(account_id) DO UPDATE SET match_id = excluded.match_id""",
-                (account, max(found, default=0)),
+                (account, max(newer)),
             )
-        if checkpoint is None:
-            LOG.info("Аккаунт %s: начальная отметка %s", account, max(found, default=0))
-        else:
-            LOG.info(
-                "Аккаунт %s: найдено после отметки: %s, добавлено в очередь: %s, последний ID: %s",
-                account, len(found), queued, max(found),
-            )
+        LOG.info("Аккаунт %s: добавлено в очередь: %s, последний ID: %s", account, queued, max(newer))
 
     async def prepare(self, match_id, *, replay=False, full_party=False):
         LOG.info("Матч %s: загружаю детали и собираю карточку", match_id)
@@ -757,6 +784,7 @@ class Monitor:
             raise ApiError("В деталях STRATZ нет ни одного игрока из текущего конфига")
         with self.db:
             if replay:
+                self.db.execute("DELETE FROM held_matches WHERE match_id = ?", (match_id,))
                 self.db.execute("DELETE FROM outbox WHERE match_id = ?", (match_id,))
             self.db.executemany(
                 """INSERT OR IGNORE INTO outbox (match_id, group_key, body, photo, caption)
@@ -778,7 +806,8 @@ class Monitor:
                 LOG.warning("Аккаунт %s: %s", account, exc)
 
         pending = self.db.execute(
-            "SELECT match_id FROM matches WHERE processed = 0 ORDER BY match_id"
+            """SELECT match_id FROM matches WHERE processed = 0
+               AND match_id NOT IN (SELECT match_id FROM held_matches) ORDER BY match_id"""
         ).fetchall()
         if pending and self.catalogs is None:
             LOG.info("STRATZ: загружаю справочники героев и предметов")
@@ -810,7 +839,8 @@ class Monitor:
             raise ApiError("Отправка не завершена. Сообщение осталось в очереди")
 
     async def deliver(self, only_match=None):
-        query = "SELECT match_id, group_key, body, photo, caption FROM outbox WHERE sent = 0"
+        query = """SELECT match_id, group_key, body, photo, caption FROM outbox WHERE sent = 0
+                   AND match_id NOT IN (SELECT match_id FROM held_matches)"""
         params = ()
         if only_match is not None:
             query += " AND match_id = ?"
@@ -1039,6 +1069,7 @@ class AdminMenu:
                 self.monitor.db.execute("DELETE FROM admin_players WHERE account_id = ?", (account,))
                 self.monitor.db.execute("DELETE FROM checkpoints WHERE account_id = ?", (account,))
                 self.monitor.db.execute("DELETE FROM notified_steam_sessions WHERE account_id = ?", (account,))
+            self.monitor.polled.discard(account)
             name = self.monitor.players.pop(account)
             if self.steam is not None:
                 self.steam.states.pop(account, None)
@@ -1063,7 +1094,7 @@ class AdminMenu:
                 self.monitor.db.execute("DELETE FROM removed_players WHERE account_id = ?", (account,))
                 self.monitor.db.execute("INSERT INTO admin_players VALUES (?, ?)", (account, name))
             self.monitor.players[account] = name
-            await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос запомнит последний матч.")
+            await self.reply(f"Добавлен игрок {name} · {account}. Первый опрос покажет последний неивентовый матч.")
 
     async def reply_stratz(self, chat_id, topic=None):
         options = {"chat_id": chat_id}

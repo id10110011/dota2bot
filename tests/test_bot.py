@@ -79,7 +79,7 @@ def test_pagination_fetches_every_new_match():
 
 @pytest.mark.parametrize("party", [0, None])
 def test_group_notification_survives_telegram_failure_and_restart(tmp_path, party):
-    match_ids = [10]
+    match_ids = []
     fetches = Counter()
     telegram_calls = []
     photo = io.BytesIO()
@@ -140,7 +140,7 @@ def test_group_notification_survives_telegram_failure_and_restart(tmp_path, part
                         PRIMARY KEY (match_id, account_id)
                     )""")
                     db.execute("INSERT INTO discoveries VALUES (11, 99)")
-                match_ids.insert(0, 11)
+                match_ids.extend([11, 10])
                 await monitor.cycle()
                 assert await monitor.deliver() == 15
                 sent, card, caption = db.execute("SELECT sent, photo, caption FROM outbox").fetchone()
@@ -946,3 +946,67 @@ def test_recent_matches_counts_raw_page_before_deduplication():
     dota.query = query
     matches = asyncio.run(dota.recent_matches(7))
     assert [m["id"] for m in matches] == list(range(20, 0, -1))
+
+
+def test_card_role_rows_keep_both_sides_aligned():
+    from cards import ROLE_ORDER, PlayerCard, team_rows
+
+    def card(role, side):
+        return PlayerCard(role, "Hero", None, None, "", (), side, role=role)
+
+    for side, order in [(True, [3, 0, 4, 2, 1]), (False, [1, 4, 0, 3, 2])]:
+        rows = team_rows([card(ROLE_ORDER[i], side) for i in order])
+        assert [p.role for p in rows] == list(ROLE_ORDER)
+    partial = [card("Мидер", True), card("Хард-саппорт", True)]
+    assert team_rows(partial) == [None, partial[0], None, None, partial[1]]
+    extra = [card("Мидер", True), card("Кор", True)]
+    assert team_rows(partial + extra) == [extra[0], partial[0], extra[1], None, partial[1]]
+
+
+@pytest.mark.parametrize("checkpoint", [None, 0, 15])
+def test_first_poll_takes_only_latest_non_event(tmp_path, checkpoint):
+    pages = []
+
+    def respond(request):
+        page = json.loads(request.content)["variables"]["page"]
+        pages.append(page)
+        before = page.get("before", 4002)
+        matches = [{"id": i, "game_mode": "EVENT" if i == 4001 else "TURBO"}
+                   for i in range(before - 1, max(0, before - 1 - page["take"]), -1)]
+        return httpx.Response(200, json={"data": {"player": {"matches": matches}}})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with closing(open_database(tmp_path / "history.sqlite3")) as db:
+                if checkpoint is not None:
+                    db.execute("INSERT INTO checkpoints VALUES (7, ?)", (checkpoint,))
+                monitor = Monitor(db, Stratz(client, "test"), None, {7: "Player"})
+                await monitor.discover(7)
+                assert pages == [{"take": 1}, {"take": PAGE_SIZE, "before": 4001}]
+                assert db.execute("SELECT match_id FROM matches").fetchall() == [(4000,)]
+                assert db.execute("SELECT match_id FROM checkpoints").fetchone() == (4000,)
+
+    asyncio.run(scenario())
+
+
+def test_legacy_flood_is_held_before_processing_or_delivery(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    with closing(open_database(path)) as db, db:
+        db.execute("PRAGMA user_version = 1")
+        db.execute("INSERT INTO checkpoints VALUES (7, 4000)")
+        db.executemany("INSERT INTO matches VALUES (?, ?)", [(i, i <= 2 or i == 4000) for i in range(1, 4001)])
+        db.executemany("INSERT INTO outbox (match_id, group_key, body) VALUES (?, 'match', ?)",
+                       [(1, "old"), (2, "old"), (4000, "latest")])
+
+    class Chat:
+        chat_id = 1
+
+        async def send(self, body, *args, **kwargs):
+            assert body == "latest"
+
+    with closing(open_database(path)) as db:
+        monitor = Monitor(db, None, Chat(), {})
+        asyncio.run(monitor.cycle())
+        asyncio.run(monitor.deliver())
+        assert db.execute("SELECT count(*) FROM held_matches").fetchone() == (3999,)
+        assert db.execute("SELECT match_id FROM outbox WHERE sent = 1").fetchall() == [(4000,)]
