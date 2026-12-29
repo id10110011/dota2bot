@@ -666,24 +666,6 @@ def open_database(path):
                 WHERE sent = 0 AND caption IS NOT NULL
             """)
             db.execute("PRAGMA user_version = 1")
-    if db.execute("PRAGMA user_version").fetchone()[0] == 1:
-        # Legacy queues have no account IDs. Keep checkpoint matches deliverable
-        # and retain the other records for manual recovery after a history flood.
-        with db:
-            db.execute("""
-                WITH pending AS (
-                    SELECT match_id FROM matches WHERE processed = 0
-                    UNION SELECT match_id FROM outbox WHERE sent = 0
-                )
-                INSERT OR IGNORE INTO held_matches
-                SELECT match_id FROM pending
-                WHERE (SELECT COUNT(*) FROM pending) > 50
-                  AND match_id NOT IN (SELECT match_id FROM checkpoints)
-            """)
-            count = db.execute("SELECT changes()").fetchone()[0]
-            if count:
-                LOG.warning("Приостановлена отправка старой очереди: %s матчей", count)
-            db.execute("PRAGMA user_version = 2")
     return db
 
 
@@ -730,6 +712,7 @@ class Monitor:
         self.interval_changed = asyncio.Event()
         self.outbox_ready = asyncio.Event()
         self.polled = set()
+        self.startup_done = asyncio.Event()
 
     def set_interval(self, seconds):
         save_interval(self.db, "poll_seconds", seconds)
@@ -772,7 +755,7 @@ class Monitor:
         if not replay and is_event(match):
             with self.db:
                 self.db.execute("UPDATE matches SET processed = 1 WHERE match_id = ?", (match_id,))
-            return
+            return False
 
         messages = []
         for key, body, won, header, players, caption in notifications(
@@ -797,6 +780,22 @@ class Monitor:
                 (match_id,),
             )
         self.outbox_ready.set()
+        return True
+
+    def keep_latest_pending(self):
+        with self.db:
+            self.db.execute("""
+                WITH pending AS (
+                    SELECT match_id FROM matches WHERE processed = 0
+                    UNION SELECT match_id FROM outbox WHERE sent = 0
+                    EXCEPT SELECT match_id FROM held_matches
+                )
+                INSERT INTO held_matches
+                SELECT match_id FROM pending WHERE match_id < (SELECT MAX(match_id) FROM pending)
+            """)
+            count = self.db.execute("SELECT changes()").fetchone()[0]
+            if count:
+                LOG.info("При запуске отложено старых матчей: %s", count)
 
     async def cycle(self):
         for account in tuple(self.players):
@@ -809,6 +808,14 @@ class Monitor:
             """SELECT match_id FROM matches WHERE processed = 0
                AND match_id NOT IN (SELECT match_id FROM held_matches) ORDER BY match_id"""
         ).fetchall()
+        startup = not self.startup_done.is_set()
+        if startup:
+            # A ready card takes precedence over any older unprocessed matches.
+            ready_id = self.db.execute("""
+                SELECT MAX(match_id) FROM outbox WHERE sent = 0
+                AND match_id NOT IN (SELECT match_id FROM held_matches)
+            """).fetchone()[0]
+            pending = [(mid,) for (mid,) in reversed(pending) if ready_id is None or mid > ready_id]
         if pending and self.catalogs is None:
             LOG.info("STRATZ: загружаю справочники героев и предметов")
             try:
@@ -818,9 +825,16 @@ class Monitor:
         if self.catalogs is not None:
             for (match_id,) in pending:
                 try:
-                    await self.prepare(match_id)
+                    prepared = await self.prepare(match_id)
+                    if startup and prepared:
+                        break
                 except ApiError as exc:
                     LOG.warning("Матч %s: %s", match_id, exc)
+                    if startup:
+                        break
+        if startup:
+            self.keep_latest_pending()
+            self.startup_done.set()
 
     async def poll_outbox(self):
         while True:
@@ -1233,6 +1247,7 @@ async def run(settings, resend_match=None, *, full_party=False):
             steam = SteamStatus(client, settings.steam_api_key, monitor) if settings.steam_api_key else None
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(poll_matches(monitor))
+                await monitor.startup_done.wait()
                 tasks.create_task(monitor.poll_outbox())
                 if steam is not None:
                     tasks.create_task(steam.poll())

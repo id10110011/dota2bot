@@ -1010,3 +1010,66 @@ def test_legacy_flood_is_held_before_processing_or_delivery(tmp_path):
         asyncio.run(monitor.deliver())
         assert db.execute("SELECT count(*) FROM held_matches").fetchone() == (3999,)
         assert db.execute("SELECT match_id FROM outbox WHERE sent = 1").fetchall() == [(4000,)]
+
+
+def test_startup_keeps_only_latest_across_players_and_both_queues(tmp_path):
+    class Dota:
+        async def history(self, account, cursor):
+            return [account + 100] if cursor is None else []
+
+    path = tmp_path / "small.sqlite3"
+    with closing(open_database(path)) as db:
+        db.execute("PRAGMA user_version = 2")
+        db.executemany("INSERT INTO outbox (match_id, group_key, body) VALUES (?, 'match', 'old')",
+                       [(97,), (99,)])
+        db.execute("INSERT INTO matches VALUES (100, 0)")
+        monitor = Monitor(db, Dota(), None, {1: "A", 2: "B"})
+        monitor.catalogs = object()
+        prepared = []
+
+        async def prepare(mid):
+            prepared.append(mid)
+            db.execute("UPDATE matches SET processed = 1 WHERE match_id = ?", (mid,))
+            db.execute("INSERT INTO outbox (match_id, group_key, body) VALUES (?, 'match', 'new')", (mid,))
+            return True
+
+        monitor.prepare = prepare
+        asyncio.run(monitor.cycle())
+        assert prepared == [102]
+        assert db.execute("SELECT match_id FROM held_matches ORDER BY match_id").fetchall() == [
+            (97,), (99,), (100,), (101,),
+        ]
+        db.executemany("INSERT INTO matches VALUES (?, 0)", [(103,), (104,)])
+        asyncio.run(monitor.cycle())
+        assert prepared == [102, 103, 104]
+        db.commit()
+
+    with closing(open_database(path)) as db:
+        monitor = Monitor(db, None, None, {})
+        asyncio.run(monitor.cycle())
+        assert db.execute("SELECT match_id FROM outbox EXCEPT SELECT match_id FROM held_matches").fetchall() == [(104,)]
+
+
+def test_startup_skips_event_before_latest_ready_card(tmp_path):
+    class Dota:
+        async def match(self, mid):
+            assert mid == 33
+            return {"match_id": mid, "game_mode": "EVENT"}
+
+    sent = []
+
+    class Chat:
+        chat_id = 1
+
+        async def send(self, body, *args, **kwargs):
+            sent.append(body)
+
+    with closing(open_database(tmp_path / "event.sqlite3")) as db:
+        db.execute("INSERT INTO matches VALUES (33, 0)")
+        db.executemany("INSERT INTO outbox (match_id, group_key, body) VALUES (?, 'match', ?)",
+                       [(31, "old"), (32, "latest")])
+        monitor = Monitor(db, Dota(), Chat(), {})
+        monitor.catalogs = object()
+        asyncio.run(monitor.cycle())
+        asyncio.run(monitor.deliver())
+        assert sent == ["latest"]
