@@ -1,14 +1,20 @@
 """STRATZ GraphQL queries and pagination."""
 
+import asyncio
+import logging
 import re
 from math import ceil
 from time import monotonic
 
 from .errors import ApiError
-from .http import json_request
+from .graphql import query_data
+from .http import request
 from .matches import is_event
 from .models import Catalogs
 
+LOG = logging.getLogger(__name__)
+RETRY_DELAYS = (1, 3)
+MAX_INLINE_DELAY = 10
 STRATZ_URL = "https://api.stratz.com/graphql"
 PAGE_SIZE = 50
 INFO_MATCH_LIMIT = 20
@@ -23,29 +29,34 @@ class Stratz:
         self._retry_at = 0.0
 
     async def query(self, query, **variables):
-        remaining = self._retry_at - monotonic()
-        if remaining > 0:
-            raise ApiError("STRATZ временно ограничил запросы", 429, retry_after=ceil(remaining))
-        try:
-            payload = await json_request(
-                self.client,
-                "STRATZ",
-                "POST",
-                STRATZ_URL,
-                headers={"Authorization": f"Bearer {self.token}", "User-Agent": "STRATZ_API"},
-                json={"query": query, "variables": variables},
-            )
-        except ApiError as exc:
-            if exc.status == 429:
-                # The menu and background jobs share one token and one quota.
-                self._retry_at = max(self._retry_at, monotonic() + (exc.retry_after or 60))
-            raise
-        if not isinstance(payload, dict) or payload.get("errors"):
-            raise ApiError("STRATZ вернул ошибку GraphQL")
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise ApiError("STRATZ: данные ответа недоступны")
-        return data
+        name = re.match(r"\s*query\s+(\w+)", query)
+        operation = name[1] if name else "query"
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            remaining = self._retry_at - monotonic()
+            if remaining > 0:
+                raise ApiError(
+                    f"STRATZ {operation}: пауза ещё {ceil(remaining)} сек.", 429, retry_after=ceil(remaining)
+                )
+            try:
+                response = await request(
+                    self.client,
+                    f"STRATZ {operation}",
+                    "POST",
+                    STRATZ_URL,
+                    headers={"Authorization": f"Bearer {self.token}", "User-Agent": "STRATZ_API"},
+                    json={"query": query, "variables": variables},
+                )
+                return query_data(response, operation, self.token)
+            except ApiError as exc:
+                if exc.status == 429 or (exc.transient and exc.retry_after > MAX_INLINE_DELAY):
+                    # Share long pauses across the menu and background jobs.
+                    self._retry_at = max(self._retry_at, monotonic() + (exc.retry_after or 60))
+                    raise
+                if not exc.transient or attempt == len(RETRY_DELAYS):
+                    raise
+                delay = max(RETRY_DELAYS[attempt], exc.retry_after)
+                LOG.warning("%s. Повтор %s из %s через %s сек.", exc, attempt + 1, len(RETRY_DELAYS), delay)
+                await asyncio.sleep(delay)
 
     async def current_rank(self, account_id):
         data = await self.query(
