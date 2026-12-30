@@ -404,3 +404,48 @@ def test_removing_and_reconnecting_chat_does_not_restore_old_retries(tmp_path):
         assert asyncio.run(monitor.delivery.deliver(2)) is None
         assert sent == [(-100, "new"), (-200, "new")]
         assert not store.queued_keys(None)
+
+
+def test_cleanup_after_latest_delivery_preserves_retry_and_replay(tmp_path, monkeypatch):
+    class Chat:
+        async def send(self, body, photo, *args, chat_id, **kwargs):
+            assert photo == b"latest"
+            if chat_id == -200:
+                raise ApiError("offline", 503)
+
+    path = tmp_path / "backlog.sqlite3"
+    with closing(open_database(path)) as db:
+        monitor = make_monitor(db, None, Chat(), {})
+        store = monitor.store
+        store.add_chat(-200, "B")
+        for mid in range(1, 41):
+            store.queue_cards(mid, [("match", "old", b"x" * 32768, "caption")], replay=False)
+        store.queue_cards(41, [("match", "last", b"latest", None)], replay=False)
+        assert store.hold_older_matches() == 40
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        before = path.stat().st_size
+        assert asyncio.run(monitor.delivery.deliver()) == 15
+        assert store.card(41, "match")[1] == b"latest"
+        assert store.recipients("match:41:match") == [-200]
+        store.remove_chat(-200)
+        monkeypatch.setattr("dota_bot.storage.MIN_RECLAIM_BYTES", 1)
+        assert asyncio.run(monitor.delivery.deliver()) is None
+        assert db.execute("SELECT COUNT(photo) FROM outbox").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM held_matches").fetchone() == (40,)
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert path.stat().st_size < before
+        store.queue_cards(1, [("match", "replay", b"fresh", None)], replay=True)
+        assert store.card(1, "match")[1] == b"fresh"
+
+
+def test_cleanup_handles_existing_images_without_new_games(tmp_path):
+    with closing(open_database(tmp_path / "old.sqlite3")) as db:
+        monitor = make_monitor(db, None, None, {})
+        with db:
+            db.execute("INSERT INTO held_matches VALUES (1)")
+            db.executemany(
+                "INSERT INTO outbox (match_id, group_key, body, photo, sent) VALUES (?, 'match', 'body', ?, ?)",
+                [(1, b"held", 0), (2, b"sent", 1)],
+            )
+        assert asyncio.run(monitor.delivery.deliver()) is None
+        assert db.execute("SELECT COUNT(photo), SUM(sent) FROM outbox").fetchone() == (0, 1)

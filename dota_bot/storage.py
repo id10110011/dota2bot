@@ -4,7 +4,12 @@ No transaction spans a network request. Player state and notification receipts
 are committed together so completed deliveries can survive process restarts.
 """
 
+import logging
+import shutil
 import sqlite3
+
+LOG = logging.getLogger(__name__)
+MIN_RECLAIM_BYTES = 64 * 1024 * 1024
 
 
 class Store:
@@ -201,6 +206,37 @@ class Store:
                 "UPDATE outbox SET sent = 1, photo = NULL WHERE match_id = ? AND group_key = ?",
                 (match_id, key),
             )
+
+    def clear_obsolete_photos(self) -> int:
+        """Bound each transaction so even a multi-GB backlog fits in a small WAL."""
+        with self.db:
+            return self.db.execute("""
+                UPDATE outbox SET photo = NULL WHERE rowid IN (
+                    SELECT rowid FROM outbox WHERE photo IS NOT NULL
+                    AND (sent = 1 OR match_id IN (SELECT match_id FROM held_matches))
+                    LIMIT 16
+                )
+            """).rowcount
+
+    def compact_if_needed(self):
+        """Reclaim large backlogs, leaving small amounts of space for SQLite to reuse."""
+        free = self.db.execute("PRAGMA freelist_count").fetchone()[0]
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        if free * page_size < MIN_RECLAIM_BYTES:
+            return
+        total = self.db.execute("PRAGMA page_count").fetchone()[0]
+        if free * 2 < total or self.queued_keys(None):
+            return
+        path = self.db.execute("PRAGMA database_list").fetchone()[2]
+        if not path:
+            return
+        # VACUUM needs room for a compact copy and its journal.
+        if shutil.disk_usage(path).free < 2 * (total - free) * page_size + MIN_RECLAIM_BYTES:
+            LOG.warning("Недостаточно места для сжатия SQLite")
+            return
+        self.db.execute("VACUUM")
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        LOG.info("База SQLite уплотнена, свободных страниц до очистки: %s", free)
 
     def _capture_targets(self, event: str):
         # Freeze the audience once. A new group must not receive someone else's retries.

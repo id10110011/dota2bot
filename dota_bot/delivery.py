@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sqlite3
 from math import ceil
 from time import monotonic
 
@@ -79,10 +80,24 @@ class Delivery:
             if not pending:
                 self.store.finish_card(match_id, key)
                 LOG.info("Матч %s обработан", match_id)
+        await self._cleanup_photos()
         if blocked:
             now = monotonic()
             return max(1, ceil(min(self._retry_at.get(chat, now) for chat in blocked) - now))
         return None
+
+    async def _cleanup_photos(self):
+        # Also sweep legacy images when the first startup pass has nothing to send.
+        try:
+            cleared = 0
+            while count := self.store.clear_obsolete_photos():
+                cleared += count
+                await asyncio.sleep(0)
+            if cleared:
+                LOG.info("Очищено старых изображений матчей: %s", cleared)
+            self.store.compact_if_needed()
+        except (sqlite3.Error, OSError) as exc:
+            LOG.warning("Не удалось завершить очистку SQLite: %s", exc)
 
     async def wait_for_work(self, delay: int | None):
         try:

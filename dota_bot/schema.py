@@ -85,6 +85,7 @@ def _migrate(db, version):
         db.execute("ALTER TABLE outbox ADD COLUMN photo BLOB")
     if "caption" not in columns:
         db.execute("ALTER TABLE outbox ADD COLUMN caption TEXT")
+    db.execute("CREATE INDEX IF NOT EXISTS stored_photos ON outbox(match_id) WHERE photo IS NOT NULL")
     if version == 0:
         # Captions queued by older versions were plain text.
         db.execute("""
