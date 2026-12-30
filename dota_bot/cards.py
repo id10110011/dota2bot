@@ -353,7 +353,8 @@ def _draw_history(name, rows, portraits):
 
     mode_x = 716
     columns = (
-        (24, "Герой и роль" if any(row.role for row in rows) else "Герой", "lm"),
+        (39, "№", "mm"),
+        (62, "Герой и роль" if any(row.role for row in rows) else "Герой", "lm"),
         (343, "Итог", "lm"),
         (454, "K/D/A", "lm"),
         (562, "IMP", "lm"),
@@ -370,16 +371,17 @@ def _draw_history(name, rows, portraits):
             radius=9,
             fill="#1b2336" if index % 2 == 0 else "#171e2e",
         )
-        draw.rounded_rectangle((24, top + 8, 111, top + 55), radius=5, fill="#29344d")
+        draw.text((39, middle), str(index + 1), anchor="mm", font=font(17, True), fill=STATS_MUTED)
+        draw.rounded_rectangle((62, top + 8, 149, top + 55), radius=5, fill="#29344d")
         portrait = portraits.get(row.portrait)
         if portrait is not None:
-            image.paste(ImageOps.fit(portrait, (88, 48), Image.Resampling.LANCZOS), (24, top + 8))
-        hero, face = fit(draw, row.hero, 19, 196, True)
+            image.paste(ImageOps.fit(portrait, (88, 48), Image.Resampling.LANCZOS), (62, top + 8))
+        hero, face = fit(draw, row.hero, 18, 158, True)
         hero_y = middle - 13 if row.role else middle
-        draw.text((125, hero_y), hero, anchor="lm", fill=STATS_WHITE, font=face)
+        draw.text((163, hero_y), hero, anchor="lm", fill=STATS_WHITE, font=face)
         if row.role:
-            role, face = fit(draw, row.role, 16, 196)
-            draw.text((125, middle + 12), role, anchor="lm", fill=STATS_MUTED, font=face)
+            role, face = fit(draw, row.role, 16, 158)
+            draw.text((163, middle + 12), role, anchor="lm", fill=STATS_MUTED, font=face)
         result, background, color = (
             ("Победа", "#193a34", "#83ebc7")
             if row.won is True

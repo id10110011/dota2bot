@@ -383,3 +383,111 @@ def test_chat_management_is_private_and_persistent(tmp_path):
             assert len(replies) == count
 
     asyncio.run(scenario())
+
+
+def test_match_uses_displayed_order_and_only_replies_in_original_topic(tmp_path, monkeypatch):
+    from dota_bot.models import Catalogs
+
+    calls = []
+    photos = []
+    messages = []
+    ids = list(range(120, 100, -1))
+
+    class Dota:
+        client = None
+
+        async def recent_matches(self, account):
+            return [{"id": mid} for mid in ids]
+
+        async def match(self, mid):
+            calls.append(mid)
+            return {
+                "match_id": mid,
+                "radiant_win": True,
+                "players": [
+                    {"account_id": 7, "player_slot": 0, "hero_id": 1},
+                    {"account_id": 8, "player_slot": 128, "hero_id": 2},
+                ],
+            }
+
+        async def catalogs(self):
+            return Catalogs({}, {}, {})
+
+    class Chat:
+        async def request(self, method, **kwargs):
+            if method == "sendMessage":
+                messages.append(kwargs["json"]["text"])
+                return
+            assert method == "sendPhoto"
+            options = kwargs["data"]
+            assert (options["chat_id"], options["message_thread_id"]) == (-100, 25)
+            filename, data, _ = kwargs["files"]["photo"]
+            photos.append((filename, options["caption"]))
+            if filename == "history.png":
+                return {"message_id": 500}
+            assert data == b"result"
+
+    async def render(client, won, header, players):
+        assert [p.tracked for p in players] == [True, False]
+        return b"result"
+
+    monkeypatch.setattr(reports, "render_card", render)
+
+    async def scenario():
+        with closing(open_database(tmp_path / "select.sqlite3")) as db:
+            chat = Chat()
+            monitor = make_monitor(db, Dota(), chat, {8: "Другой"})
+            monitor.store.add_chat(-200, "B")
+            menu = AdminMenu(chat, monitor, 1)
+
+            async def command(text, user=9, group=-100, topic=25, reply_to=None):
+                await menu.handle(
+                    {
+                        "message": {
+                            "text": text,
+                            "from": {"id": user},
+                            "chat": {"id": group, "type": "supergroup"},
+                            "is_topic_message": True,
+                            "message_thread_id": topic,
+                            "reply_to_message": {"message_id": reply_to},
+                        }
+                    }
+                )
+
+            await command("/info 7")
+            assert "/match 1" in photos[0][1]
+            ids.insert(0, 121)
+            await command("/match 1", user=10)
+            await command("/match 1", topic=26)
+            await command("/match 1", group=-200)
+            assert len(messages) == 3 and all("/info" in m for m in messages)
+            await command("5")
+            await command("5", reply_to=499)
+            await command("5", reply_to=500, user=10)
+            await command("/match 1", group=-300)
+            assert not calls and len(messages) == 3
+            await command("/match 1")
+            await command("/match 20")
+            await command("5", reply_to=500)
+            assert calls == [120, 101, 116]
+            assert all(filename == "match.png" for filename, _ in photos[1:])
+            assert "Победа" in photos[1][1] and "Матч 120" in photos[1][1]
+            assert not monitor.delivery.ready.is_set()
+            assert monitor.players == {8: "Другой"}
+            for table in ("matches", "outbox", "checkpoints", "delivery_targets"):
+                assert not db.execute(f"SELECT * FROM {table}").fetchall()
+
+            ids[:] = [121]
+            await command("/info 7")
+            for text in ("/match", "/match 0", "/match 21", "/match abc", "/match 2"):
+                await command(text)
+            assert len(messages) == 8
+            assert calls == [120, 101, 116]
+            await command("/match 1")
+            assert calls[-1] == 121
+            ids.clear()
+            await command("/info 7")
+            await command("/match 1")
+            assert "/info" in messages[-1]
+
+    asyncio.run(scenario())
