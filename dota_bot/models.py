@@ -29,6 +29,7 @@ class PlayerCard:
     season_rank: int | None = None
     role: str = ""
     networth: int | None = None
+    hero_damage: int | None = None
 
 
 @dataclass(frozen=True)

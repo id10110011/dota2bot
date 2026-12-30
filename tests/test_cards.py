@@ -5,11 +5,11 @@ from contextlib import closing
 
 import httpx
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from dota_bot.cards import ROLE_ORDER, rank_badge, rank_medal, render_history, team_rows
+from dota_bot.cards import ROLE_ORDER, rank_badge, rank_medal, render_card, render_history, team_rows
 from dota_bot.matches import history_row, match_type, notifications
-from dota_bot.models import Catalogs, HistoryRow, PlayerCard
+from dota_bot.models import Catalogs, HistoryRow, MatchHeader, PlayerCard
 from dota_bot.schema import open_database
 from dota_bot.stratz import Stratz
 
@@ -132,6 +132,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
 
     def respond(request):
         body = json.loads(request.content)
+        assert "hero_damage: heroDamage" in body["query"]
         assert "party_id: partyId" in body["query"]
         assert "duration_seconds: durationSeconds" in body["query"]
         assert "position role roleBasic lane networth" in body["query"]
@@ -150,6 +151,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
                                 "isRadiant": True,
                                 "steamAccount": {"name": f"Nick{index + 1}", "seasonRank": 34 + index},
                                 **role_data[index],
+                                "hero_damage": index * 10000,
                                 "networth": 25340 + index * 500,
                             }
                             for index in range(5)
@@ -187,6 +189,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
         "Хард-саппорт",
     ]
     assert cards[-1].role == ""
+    assert [card.hero_damage for card in cards] == [0, 10000, 20000, 30000, 40000, None]
     assert [card.networth for card in cards] == [25340, 25840, 26340, 26840, 27340, None]
     assert [card.party_number for card in cards] == numbers
     assert [card.season_rank for card in cards] == [34, 35, 36, 37, 38, None]
@@ -258,3 +261,23 @@ def test_card_role_rows_keep_both_sides_aligned():
 def test_unknown_role_is_omitted_in_history():
     assert history_row({}, 7).role == ""
     assert history_row({"players": [{"account_id": 7, "role": "UNKNOWN"}]}, 7).role == ""
+
+
+def test_match_card_shows_damage_for_both_sides_and_distinguishes_zero(monkeypatch):
+    labels = {}
+    original = ImageDraw.ImageDraw.text
+
+    def capture(self, xy, text, *args, **kwargs):
+        labels[xy] = text
+        return original(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", capture)
+    players = [
+        PlayerCard("Name", "Hero", None, 450, "1 / 2 / 3", (), side, hero_damage=damage)
+        for side, damage in [(True, 123456), (False, 0), (False, None)]
+    ]
+    asyncio.run(render_card(None, True, MatchHeader("01.01.2026", "Рейтинг", "36:00"), players))
+    assert labels[(396, 206)] == labels[(1256, 206)] == "Урон по героям"
+    assert labels[(396, 238)] == "123 456"
+    assert labels[(1256, 238)] == "0"
+    assert labels[(1256, 516)] == "—"

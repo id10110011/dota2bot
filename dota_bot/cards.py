@@ -207,11 +207,18 @@ def _draw_match(radiant_win, match_header, players, assets):
                 draw.text(
                     (x0 + 57 + name_width, top + 36), display, anchor="lm", font=display_face, fill="#f3f5ff"
                 )
-            hero, face = fit(draw, player.hero, 25, 315)
+            damage = player.hero_damage
+            amount = f"{damage:,}".replace(",", " ") if type(damage) is int else "—"
+            draw.text(
+                (x0 + 396, top + 74), "Урон по героям", anchor="mm", font=font(17, True), fill=STATS_MUTED
+            )
+            draw.text((x0 + 396, top + 106), amount, anchor="mm", font=display_font(26), fill="#ff9985")
+
+            hero, face = fit(draw, player.hero, 25, 255)
             hero_y = top + (84 if player.role else 101)
             draw.text((x0 + 42, hero_y), hero, anchor="lm", font=face, fill="#a9b9de")
             if player.role:
-                role, role_face = fit(draw, player.role, 20, 315, bold=True)
+                role, role_face = fit(draw, player.role, 20, 255, bold=True)
                 draw.text((x0 + 42, top + 119), role, anchor="lm", font=role_face, fill=ROLE_BLUE)
             draw_networth(draw, x0 + 42, top + 151, player.networth)
 
