@@ -385,7 +385,7 @@ def test_chat_management_is_private_and_persistent(tmp_path):
     asyncio.run(scenario())
 
 
-def test_match_uses_displayed_order_and_only_replies_in_original_topic(tmp_path, monkeypatch):
+def test_match_ignores_previous_info_and_only_replies_in_original_topic(tmp_path, monkeypatch):
     from dota_bot.models import Catalogs
 
     calls = []
@@ -455,40 +455,31 @@ def test_match_uses_displayed_order_and_only_replies_in_original_topic(tmp_path,
                 )
 
             await command("/info 7")
-            assert "/match 1" in photos[0][1]
-            ids.insert(0, 121)
-            await command("/match 1", user=10)
-            await command("/match 1", topic=26)
-            await command("/match 1", group=-200)
-            assert len(messages) == 3 and all("/info" in m for m in messages)
+            assert "/match 7 1" in photos[0][1]
             await command("5")
-            await command("5", reply_to=499)
-            await command("5", reply_to=500, user=10)
-            await command("/match 1", group=-300)
-            assert not calls and len(messages) == 3
-            await command("/match 1")
-            await command("/match 20")
             await command("5", reply_to=500)
-            assert calls == [120, 101, 116]
+            await command("/match 7 1", group=-300)
+            assert not messages and not calls
+            for text in ("/match", "/match 1", "/match 5", "/match 20", "/match 21", "/match abc"):
+                await command(text)
+            assert len(messages) == 6 and not calls
+            assert all("/match Данек 5" in message for message in messages)
+
+            ids.insert(0, 121)
+            await command("/match 7 1")
+            await command("/match 7 20")
+            assert calls == [121, 102]
             assert all(filename == "match.png" for filename, _ in photos[1:])
-            assert "Победа" in photos[1][1] and "Матч 120" in photos[1][1]
+            assert "Победа" in photos[1][1] and "Матч 121" in photos[1][1]
             assert not monitor.delivery.ready.is_set()
             assert monitor.players == {8: "Другой"}
             for table in ("matches", "outbox", "checkpoints", "delivery_targets"):
                 assert not db.execute(f"SELECT * FROM {table}").fetchall()
 
             ids[:] = [121]
-            await command("/info 7")
-            for text in ("/match", "/match 0", "/match 21", "/match abc", "/match 2"):
-                await command(text)
-            assert len(messages) == 8
-            assert calls == [120, 101, 116]
-            await command("/match 1")
-            assert calls[-1] == 121
-            ids.clear()
-            await command("/info 7")
-            await command("/match 1")
-            assert "/info" in messages[-1]
+            await command("/match 7 2")
+            assert "доступно матчей: 1" in messages[-1]
+            assert calls == [121, 102]
 
     asyncio.run(scenario())
 

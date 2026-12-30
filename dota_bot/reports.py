@@ -3,8 +3,6 @@
 import asyncio
 import logging
 import re
-from collections import OrderedDict
-from dataclasses import dataclass
 from datetime import datetime
 from html import escape
 
@@ -18,39 +16,16 @@ LOG = logging.getLogger(__name__)
 REPORT_COMMANDS = {"/rank", "/today", "/stratz", "/info", "/match", "/status"}
 
 
-HistoryScope = tuple[int, int | None, int | None]  # chat, topic, sender
-MAX_HISTORIES = 512
-
-
-@dataclass(frozen=True)
-class History:
-    account: int
-    label: str
-    ids: tuple[int, ...]
-    message_id: int | None
-
-
 class Reports:
     def __init__(self, monitor, steam):
         self.monitor = monitor
         self.steam = steam
 
-        self.histories: OrderedDict[HistoryScope, History] = OrderedDict()
-
-    def is_history_reply(self, scope, message_id):
-        history = self.histories.get(scope)
-        return history is not None and message_id is not None and history.message_id == message_id
-
-    def forget_chat(self, chat_id):
-        for scope in list(self.histories):
-            if scope[0] == chat_id:
-                del self.histories[scope]
-
-    async def handle(self, command, arguments, reply: Reply, scope: HistoryScope):
+    async def handle(self, command, arguments, reply: Reply):
         if command == "/info":
-            await self.info(arguments, reply, scope)
+            await self.info(arguments, reply)
         elif command == "/match":
-            await self.match(arguments.strip(), reply, scope)
+            await self.match(arguments.strip(), reply)
         elif command == "/stratz":
             await self.links(reply)
         elif command == "/status":
@@ -135,7 +110,7 @@ class Reports:
             account, label = players[0]
         return account, label
 
-    async def info(self, name, reply, scope):
+    async def info(self, name, reply):
         player = await self.resolve_player(name, reply)
         if player is None:
             return
@@ -145,60 +120,43 @@ class Reports:
             if matches:
                 rows = [history_row(match, account) for match in matches]
                 photo = await render_history(self.monitor.dota.client, label, rows)
-                message_id = await reply.photo(
-                    "history.png",
-                    photo,
-                    caption=f"{label} · Для просмотра матча отправьте /match 1 или ответьте на эту карточку номером строки.",
+                await reply.photo(
+                    "history.png", photo, caption=f"Просмотр матча по номеру — /match {account} 1"
                 )
-                self.histories[scope] = History(account, label, tuple(m["id"] for m in matches), message_id)
-                self.histories.move_to_end(scope)
-                if len(self.histories) > MAX_HISTORIES:
-                    self.histories.popitem(last=False)
                 return
         except ApiError as exc:
             LOG.warning("История игрока %s: %s", account, exc)
             await reply.text("Не удалось загрузить или отправить историю матчей. Попробуйте позже.")
             return
-        self.histories.pop(scope, None)
         await reply.text("В истории STRATZ пока нет неивентовых матчей этого игрока.")
 
-    async def match(self, arguments, reply, scope):
+    async def match(self, arguments, reply):
         parts = arguments.rsplit(maxsplit=1)
         if len(parts) == 1 and re.fullmatch(r"[1-9][0-9]{2,18}", arguments) and int(arguments) < 2**63:
             await self.show_match(int(arguments), reply)
             return
-        if not parts or not re.fullmatch(r"(?:[1-9]|1[0-9]|20)", parts[-1]):
+        if len(parts) != 2 or not re.fullmatch(r"(?:[1-9]|1[0-9]|20)", parts[-1]):
             await reply.text(
                 "Укажите номер от 1 до 20 после имени или Steam ID.\n"
                 "/match Данек 5\n/match 412196175 1\n"
-                "Из списка /info — /match 1. По ID матча — /match 9180705618."
+                "По ID матча — /match 9180705618."
             )
             return
         number = int(parts[-1])
-        if len(parts) == 2:
-            player = await self.resolve_player(parts[0], reply)
-            if player is None:
-                return
-            account, label = player
-            try:
-                matches = await self.monitor.dota.recent_matches(account)
-            except ApiError as exc:
-                LOG.warning("История игрока %s: %s", account, exc)
-                await reply.text("Не удалось загрузить историю STRATZ. Попробуйте позже.")
-                return
-            ids = [match["id"] for match in matches]
-        else:
-            history = self.histories.get(scope)
-            if history is None:
-                await reply.text("Сначала отправьте /info Данек или укажите игрока сразу — /match Данек 1.")
-                return
-            account, label, ids = history.account, history.label, history.ids
-        if number > len(ids):
-            await reply.text(
-                f"У игрока {label} доступно матчей: {len(ids)}. Выберите строку из списка /info."
-            )
+        player = await self.resolve_player(parts[0], reply)
+        if player is None:
             return
-        await self.show_match(ids[number - 1], reply, player=(account, label), number=number)
+        account, label = player
+        try:
+            matches = await self.monitor.dota.recent_matches(account)
+        except ApiError as exc:
+            LOG.warning("История игрока %s: %s", account, exc)
+            await reply.text("Не удалось загрузить историю STRATZ. Попробуйте позже.")
+            return
+        if number > len(matches):
+            await reply.text(f"У игрока {label} доступно матчей: {len(matches)}.")
+            return
+        await self.show_match(matches[number - 1]["id"], reply, player=player, number=number)
 
     async def show_match(self, match_id, reply, *, player=None, number=None):
         dota = self.monitor.dota

@@ -30,24 +30,11 @@ class AdminMenu:
             return
         chat_id = chat["id"]
         parts = message["text"].strip().split(maxsplit=1)
-        if not parts:
+        if not parts or not parts[0].startswith("/"):
             return
+        command, _, recipient = parts[0].partition("@")
+        arguments = parts[1] if len(parts) == 2 else ""
         sender = message.get("from")
-        topic = message.get("message_thread_id") if message.get("is_topic_message") else None
-        sender_id = sender.get("id") if isinstance(sender, dict) else None
-        scope = (chat_id, topic, sender_id)
-        if parts[0].startswith("/"):
-            command, _, recipient = parts[0].partition("@")
-            arguments = parts[1] if len(parts) == 2 else ""
-        elif len(parts) == 1 and re.fullmatch(r"[0-9]{1,2}", parts[0]):
-            original = message.get("reply_to_message")
-            if not isinstance(original, dict) or not self.reports.is_history_reply(
-                scope, original.get("message_id")
-            ):
-                return
-            command, recipient, arguments = "/match", "", parts[0]
-        else:
-            return
         private_admin = (
             self.user_id is not None
             and chat.get("type") == "private"
@@ -69,9 +56,10 @@ class AdminMenu:
                 self.bot_username = bot["username"].casefold()
             if recipient.casefold() != self.bot_username:
                 return
+        topic = message.get("message_thread_id") if message.get("is_topic_message") else None
         reply = Reply(self.telegram, chat_id, topic)
         if command in REPORT_COMMANDS:
-            await self.reports.handle(command, arguments, reply, scope)
+            await self.reports.handle(command, arguments, reply)
         elif private_admin:
             await self.admin(command, arguments.strip(), reply)
 
@@ -182,7 +170,6 @@ class AdminMenu:
         if command == "/removechat":
             removed = store.remove_chat(chat_id)
             if removed:
-                self.reports.forget_chat(chat_id)
                 self.monitor.delivery.forget_chat(chat_id)
                 self.monitor.chats_changed.set()
             await reply.text(f"Чат {chat_id} отключён." if removed else "Такого чата нет в рассылке.")
