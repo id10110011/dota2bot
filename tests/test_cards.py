@@ -133,7 +133,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
 
     def respond(request):
         body = json.loads(request.content)
-        assert "hero_healing: heroHealing" in body["query"]
+        assert "hero_healing: heroHealing award" in body["query"]
         assert "hero_damage: heroDamage" in body["query"]
         assert "party_id: partyId" in body["query"]
         assert "duration_seconds: durationSeconds" in body["query"]
@@ -153,6 +153,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
                                 "isRadiant": True,
                                 "steamAccount": {"name": f"Nick{index + 1}", "seasonRank": 34 + index},
                                 **role_data[index],
+                                "award": ["MVP", "TOP_CORE", "NONE", "TOP_SUPPORT", None][index],
                                 "hero_healing": index * 100,
                                 "hero_damage": index * 10000,
                                 "networth": 25340 + index * 500,
@@ -192,6 +193,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
         "Хард-саппорт",
     ]
     assert cards[-1].role == ""
+    assert [card.award for card in cards] == ["MVP", "TOP_CORE", "NONE", "TOP_SUPPORT", None, None]
     assert [card.hero_healing for card in cards] == [0, 100, 200, 300, 400, None]
     assert [card.hero_damage for card in cards] == [0, 10000, 20000, 30000, 40000, None]
     assert [card.networth for card in cards] == [25340, 25840, 26340, 26840, 27340, None]
@@ -320,3 +322,23 @@ def test_match_score_and_positive_healing_only(monkeypatch):
     assert build()[0].score is None
     roster.pop()
     assert build()[0].score is None
+
+
+def test_awards_are_drawn_only_on_the_winning_players_portraits():
+    players = [
+        PlayerCard("Name", "Hero", None, 450, "1 / 2 / 3", (), side, award=award)
+        for side, awards in [(True, ["MVP", "TOP_CORE", "NONE"]), (False, ["TOP_SUPPORT", None, "UNKNOWN"])]
+        for award in awards
+    ]
+    png = asyncio.run(render_card(None, False, MatchHeader("01.01.2026", "Рейтинг", "36:00"), players))
+    with Image.open(io.BytesIO(png)) as image:
+
+        def badge(side, row):
+            x = 495 + side * 860
+            y = 132 + row * 278 + 96
+            return image.crop((x, y, x + 250, y + 34)).tobytes()
+
+        assert bytes.fromhex("ffd465") in badge(0, 0)
+        assert bytes.fromhex("ffab82") in badge(0, 1)
+        assert bytes.fromhex("80e6ff") in badge(1, 0)
+        assert badge(0, 2) == badge(1, 1) == badge(1, 2)

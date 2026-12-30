@@ -32,6 +32,7 @@ class PlayerCard:
     networth: int | None = None
     hero_damage: int | None = None
     hero_healing: int | None = None
+    award: str | None = None
 
 
 @dataclass(frozen=True)

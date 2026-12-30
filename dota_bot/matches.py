@@ -286,6 +286,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
                 networth=player.get("networth"),
                 hero_damage=player.get("hero_damage"),
                 hero_healing=player.get("hero_healing"),
+                award=player.get("award"),
             )
         )
     yield "match", "\n\n".join(lines), radiant_win, header, cards, "\n".join(caption_lines)

@@ -110,6 +110,40 @@ def draw_networth(draw, x, y, networth):
     draw.text((x + 29, y), amount, anchor="lm", font=display_font(27), fill=GPM_GOLD)
 
 
+AWARDS = {
+    "MVP": ("MVP", "#ffd465"),
+    "TOP_CORE": ("Лучшая основа", "#ffab82"),
+    "TOP_SUPPORT": ("Лучшая поддержка", "#80e6ff"),
+}
+
+
+@lru_cache(maxsize=3)
+def _award_badge(award):
+    """Render the icon at double resolution for smooth edges without emoji fonts."""
+    label, color = AWARDS[award]
+    face = font(34, True)
+    width = 94 + round(face.getlength(label))
+    badge = Image.new("RGBA", (width, 68))
+    draw = ImageDraw.Draw(badge)
+    background = "#101426"
+    draw.rounded_rectangle((0, 0, width - 1, 67), radius=16, fill=background, outline=color, width=2)
+    if award == "MVP":
+        draw.polygon([(14, 19), (28, 30), (39, 13), (50, 30), (64, 19), (58, 44), (20, 44)], fill=color)
+        draw.rectangle((21, 48, 57, 52), fill=color)
+    elif award == "TOP_CORE":
+        draw.polygon([(28, 35), (49, 14), (62, 12), (60, 25), (39, 46)], fill=color)
+        draw.line((20, 31, 43, 54), fill=color, width=6)
+        draw.line((30, 44, 18, 56), fill=color, width=7)
+    else:
+        draw.polygon(
+            [(39, 10), (61, 18), (58, 40), (51, 50), (39, 58), (27, 50), (20, 40), (17, 18)], fill=color
+        )
+        draw.rectangle((35, 21, 43, 45), fill=background)
+        draw.rectangle((27, 29, 51, 37), fill=background)
+    draw.text((74, 33), label, font=face, anchor="lm", fill=color)
+    return badge.resize((width // 2, 34), Image.Resampling.LANCZOS)
+
+
 ROLE_ORDER = ("Керри", "Мидер", "Офлейнер", "Саппорт", "Хард-саппорт")
 
 
@@ -274,6 +308,9 @@ def _draw_match(radiant_win, match_header, players, assets):
                     fill=party_color,
                 )
             tile(x0 + 488, top + 15, 332, 122, player.portrait, "Нет портрета")
+            if player.award in AWARDS:
+                badge = _award_badge(player.award)
+                image.paste(badge, (x0 + 495, top + 96), badge)
             for slot, path in enumerate(player.slots):
                 if slot < 6:
                     x, y = 488 + (slot % 3) * 70, top + 145 + (slot // 3) * 53
