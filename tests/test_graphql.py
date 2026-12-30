@@ -130,3 +130,34 @@ def test_server_error_with_graphql_body_retries_and_keeps_reason(delays):
     with pytest.raises(ApiError, match="Maintenance"):
         asyncio.run(run_query(respond))
     assert delays == [1, 3]
+
+
+def test_npgsql_history_error_retries_despite_http_success(delays):
+    calls = []
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        if len(calls) < 3:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {"player": {"matches": None}},
+                    "errors": [
+                        {
+                            "message": "Error trying to resolve field 'matches'.",
+                            "path": ["player", "matches"],
+                            "locations": [{"line": 2, "column": 52}],
+                            "extensions": {"code": "NPGSQL"},
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"data": {"player": {"matches": [{"id": 42}]}}})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await Stratz(client, "private-key").history(7, None)
+
+    assert asyncio.run(scenario()) == [42]
+    assert delays == [1, 3]
+    assert calls == [calls[0]] * 3

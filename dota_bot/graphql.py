@@ -7,6 +7,7 @@ from .http import retry_after_seconds
 
 TRANSIENT_HTTP = {408, 500, 502, 503, 504}
 TRANSIENT_CODES = {
+    "NPGSQL",
     "INTERNAL_SERVER_ERROR",
     "INTERNAL_ERROR",
     "TIMEOUT",
