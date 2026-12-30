@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 from contextlib import closing
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -132,6 +133,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
 
     def respond(request):
         body = json.loads(request.content)
+        assert "hero_healing: heroHealing" in body["query"]
         assert "hero_damage: heroDamage" in body["query"]
         assert "party_id: partyId" in body["query"]
         assert "duration_seconds: durationSeconds" in body["query"]
@@ -151,6 +153,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
                                 "isRadiant": True,
                                 "steamAccount": {"name": f"Nick{index + 1}", "seasonRank": 34 + index},
                                 **role_data[index],
+                                "hero_healing": index * 100,
                                 "hero_damage": index * 10000,
                                 "networth": 25340 + index * 500,
                             }
@@ -189,6 +192,7 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
         "Хард-саппорт",
     ]
     assert cards[-1].role == ""
+    assert [card.hero_healing for card in cards] == [0, 100, 200, 300, 400, None]
     assert [card.hero_damage for card in cards] == [0, 10000, 20000, 30000, 40000, None]
     assert [card.networth for card in cards] == [25340, 25840, 26340, 26840, 27340, None]
     assert [card.party_number for card in cards] == numbers
@@ -281,3 +285,38 @@ def test_match_card_shows_damage_for_both_sides_and_distinguishes_zero(monkeypat
     assert labels[(396, 238)] == "123 456"
     assert labels[(1256, 238)] == "0"
     assert labels[(1256, 516)] == "—"
+
+
+def test_match_score_and_positive_healing_only(monkeypatch):
+    roster = [
+        {**player(index + 1, slot, None), "kills": 0 if slot < 128 else index}
+        for index, slot in enumerate([128, 0, 129, 1, 130, 2, 131, 3, 132, 4])
+    ]
+
+    def build():
+        match = {"players": roster, "radiant_win": False}
+        _, _, _, header, cards, _ = next(notifications(match, {1: "A"}, Catalogs({}, {}, {})))
+        return header, cards
+
+    header, cards = build()
+    assert header.score == (0, 20)
+    labels = {}
+    original = ImageDraw.ImageDraw.text
+
+    def capture(self, xy, text, *args, **kwargs):
+        labels[xy] = text
+        return original(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", capture)
+    cards = [
+        replace(card, hero_healing=value)
+        for card, value in zip(cards, [0, None, 1, -3, 0, 12450, 0, None, 0, 0], strict=True)
+    ]
+    asyncio.run(render_card(None, False, header, cards))
+    assert [labels[(x, 87)] for x in (842, 860, 878)] == ["0", ":", "20"]
+    assert list(labels.values()).count("Лечение") == 2
+    assert {text for text in labels.values() if text.startswith("+")} == {"+1", "+12 450"}
+    roster[-1]["kills"] = None
+    assert build()[0].score is None
+    roster.pop()
+    assert build()[0].score is None

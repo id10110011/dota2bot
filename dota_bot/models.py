@@ -8,6 +8,7 @@ class MatchHeader:
     start: str
     mode: str
     duration: str | None
+    score: tuple[int, int] | None = None
 
     def summary(self):
         title = f"{self.start} · {self.mode}"
@@ -30,6 +31,7 @@ class PlayerCard:
     role: str = ""
     networth: int | None = None
     hero_damage: int | None = None
+    hero_healing: int | None = None
 
 
 @dataclass(frozen=True)

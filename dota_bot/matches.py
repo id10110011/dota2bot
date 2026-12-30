@@ -151,6 +151,19 @@ def history_row(match, account_id):
     )
 
 
+def kill_score(roster) -> tuple[int, int] | None:
+    """Return Radiant and Dire kills only for a complete five-on-five scoreboard."""
+    if len(roster) != 10 or len({p["player_slot"] for p in roster}) != 10:
+        return None
+    if any(type(p.get("kills")) is not int or p["kills"] < 0 for p in roster):
+        return None
+    radiant = [p["kills"] for p in roster if p["player_slot"] < 128]
+    dire = [p["kills"] for p in roster if p["player_slot"] >= 128]
+    if len(radiant) != 5:
+        return None
+    return sum(radiant), sum(dire)
+
+
 def notifications(match, tracked, catalogs, *, full_party=False):
     players = match.get("players")
     if (
@@ -212,7 +225,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
     if type(duration) is int and duration > 0:
         minutes, seconds = divmod(duration, 60)
         duration_label = f"{minutes}:{seconds:02d}"
-    header = MatchHeader(start_label, match_type(match), duration_label)
+    header = MatchHeader(start_label, match_type(match), duration_label, kill_score(roster))
     if len(watched_teams) == 1:
         result = "🏆 Победа" if radiant_win in watched_teams else "🔻 Поражение"
     else:
@@ -272,6 +285,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
                 role=player_role(player),
                 networth=player.get("networth"),
                 hero_damage=player.get("hero_damage"),
+                hero_healing=player.get("hero_healing"),
             )
         )
     yield "match", "\n\n".join(lines), radiant_win, header, cards, "\n".join(caption_lines)

@@ -167,6 +167,13 @@ def _draw_match(radiant_win, match_header, players, assets):
         draw.text((x, 39), label, anchor="lm", font=face, fill=color)
         x += label_width
 
+    if match_header.score is not None:
+        radiant, dire = match_header.score
+        score_face = display_font(40)
+        draw.text((panel - 18, 87), str(radiant), anchor="rm", font=score_face, fill=colors[0])
+        draw.text((panel, 87), ":", anchor="mm", font=display_font(30), fill=STATS_MUTED)
+        draw.text((panel + 18, 87), str(dire), anchor="lm", font=score_face, fill=colors[1])
+
     def tile(x, y, w, h, path, label=""):
         source = assets.get(path)
         if source is not None:
@@ -221,6 +228,19 @@ def _draw_match(radiant_win, match_header, players, assets):
                 role, role_face = fit(draw, player.role, 20, 255, bold=True)
                 draw.text((x0 + 42, top + 119), role, anchor="lm", font=role_face, fill=ROLE_BLUE)
             draw_networth(draw, x0 + 42, top + 151, player.networth)
+
+            healing = player.hero_healing
+            if type(healing) is int and healing > 0:
+                draw.text(
+                    (x0 + 269, top + 153), "Лечение", anchor="mm", font=font(17, True), fill=STATS_MUTED
+                )
+                draw.text(
+                    (x0 + 269, top + 187),
+                    f"+{healing:,}".replace(",", " "),
+                    anchor="mm",
+                    font=display_font(24),
+                    fill="#68e7bd",
+                )
 
             gpm = str(player.gpm) if player.gpm is not None else "—"
             gpm_face = display_font(30)
