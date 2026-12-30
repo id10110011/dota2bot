@@ -133,6 +133,9 @@ def test_stratz_party_zero_and_solo_are_distinct(tmp_path, monkeypatch, party, m
 
     def respond(request):
         body = json.loads(request.content)
+        assert "item_neutral: neutral0Id" in body["query"]
+        for slot in range(3):
+            assert f"backpack_{slot}: backpack{slot}Id" in body["query"]
         assert "hero_healing: heroHealing award" in body["query"]
         assert "hero_damage: heroDamage" in body["query"]
         assert "party_id: partyId" in body["query"]
@@ -283,10 +286,10 @@ def test_match_card_shows_damage_for_both_sides_and_distinguishes_zero(monkeypat
         for side, damage in [(True, 123456), (False, 0), (False, None)]
     ]
     asyncio.run(render_card(None, True, MatchHeader("01.01.2026", "Рейтинг", "36:00"), players))
-    assert labels[(396, 206)] == labels[(1256, 206)] == "Урон по героям"
-    assert labels[(396, 238)] == "123 456"
-    assert labels[(1256, 238)] == "0"
-    assert labels[(1256, 516)] == "—"
+    assert labels[(220, 327)] == labels[(1080, 327)] == "Урон"
+    assert labels[(220, 358)] == "123 456"
+    assert labels[(1080, 358)] == "0"
+    assert labels[(1080, 636)] == "—"
 
 
 def test_match_score_and_positive_healing_only(monkeypatch):
@@ -336,9 +339,49 @@ def test_awards_are_drawn_only_on_the_winning_players_portraits():
         def badge(side, row):
             x = 495 + side * 860
             y = 132 + row * 278 + 96
-            return image.crop((x, y, x + 250, y + 34)).tobytes()
+            return image.crop((x + 6, y + 5, x + 30, y + 29)).getcolors(1024)
 
-        assert bytes.fromhex("ffd465") in badge(0, 0)
-        assert bytes.fromhex("ffab82") in badge(0, 1)
-        assert bytes.fromhex("80e6ff") in badge(1, 0)
+        # The supplied glyphs are antialiased when scaled to the portrait.
+        def has_color(colors, rgb):
+            return any(max(abs(a - b) for a, b in zip(color, rgb, strict=True)) <= 8 for _, color in colors)
+
+        assert has_color(badge(0, 0), (175, 90, 222))
+        assert has_color(badge(0, 1), (241, 87, 40))
+        assert has_color(badge(1, 0), (21, 214, 239))
         assert badge(0, 2) == badge(1, 1) == badge(1, 2)
+
+
+def test_neutral_and_backpack_keep_their_own_slots():
+    paths = {i: f"/apps/dota2/images/dota_react/items/test_{i}.png" for i in range(1, 11)}
+    catalogs = Catalogs(
+        {}, {str(i): str(i) for i in paths}, {str(i): {"img": path} for i, path in paths.items()}
+    )
+    row = {
+        **player(1, 0, None),
+        **{f"item_{i}": i + 1 for i in range(6)},
+        "item_neutral": 7,
+        "backpack_0": 8,
+        "backpack_1": None,
+        "backpack_2": 10,
+    }
+    match = {"players": [row, player(2, 128, None)], "radiant_win": True}
+    _, _, won, header, cards, _ = next(notifications(match, {1: "A"}, catalogs))
+
+    def respond(request):
+        item = int(request.url.path.split("_")[-1].split(".")[0])
+        data = io.BytesIO()
+        Image.new("RGB", (80, 60), (item, 50, 100)).save(data, "PNG")
+        return httpx.Response(200, content=data.getvalue())
+
+    async def render():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await render_card(client, won, header, cards)
+
+    with Image.open(io.BytesIO(asyncio.run(render()))) as image:
+        for i in range(6):
+            assert image.getpixel((520 + i % 3 * 70, 301 + i // 3 * 53)) == (i + 1, 50, 100)
+        assert image.getpixel((729, 327)) == (7, 50, 100)
+        assert image.getpixel((1589, 327)) == (38, 49, 76)
+        assert image.getpixel((794, 292)) == (8, 50, 100)
+        assert image.getpixel((794, 327)) == (34, 46, 73)
+        assert image.getpixel((794, 362)) == (10, 50, 100)

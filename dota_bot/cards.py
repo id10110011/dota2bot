@@ -45,7 +45,7 @@ def font(size, bold=False):
     return ImageFont.load_default(size)
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=24)
 def display_font(size):
     return ImageFont.truetype(ASSETS / "fonts" / "RussoOne-Regular.ttf", size)
 
@@ -111,37 +111,86 @@ def draw_networth(draw, x, y, networth):
 
 
 AWARDS = {
-    "MVP": ("MVP", "#ffd465"),
-    "TOP_CORE": ("Лучшая основа", "#ffab82"),
+    "MVP": ("MVP", "#dfb1ff"),
+    "TOP_CORE": ("Лучшая основа", "#ffad90"),
     "TOP_SUPPORT": ("Лучшая поддержка", "#80e6ff"),
 }
 
 
 @lru_cache(maxsize=3)
 def _award_badge(award):
-    """Render the icon at double resolution for smooth edges without emoji fonts."""
     label, color = AWARDS[award]
-    face = font(34, True)
-    width = 94 + round(face.getlength(label))
+    face = font(32, True)
+    width = 90 + round(face.getlength(label))
     badge = Image.new("RGBA", (width, 68))
     draw = ImageDraw.Draw(badge)
-    background = "#101426"
-    draw.rounded_rectangle((0, 0, width - 1, 67), radius=16, fill=background, outline=color, width=2)
-    if award == "MVP":
-        draw.polygon([(14, 19), (28, 30), (39, 13), (50, 30), (64, 19), (58, 44), (20, 44)], fill=color)
-        draw.rectangle((21, 48, 57, 52), fill=color)
-    elif award == "TOP_CORE":
-        draw.polygon([(28, 35), (49, 14), (62, 12), (60, 25), (39, 46)], fill=color)
-        draw.line((20, 31, 43, 54), fill=color, width=6)
-        draw.line((30, 44, 18, 56), fill=color, width=7)
-    else:
-        draw.polygon(
-            [(39, 10), (61, 18), (58, 40), (51, 50), (39, 58), (27, 50), (20, 40), (17, 18)], fill=color
-        )
-        draw.rectangle((35, 21, 43, 45), fill=background)
-        draw.rectangle((27, 29, 51, 37), fill=background)
-    draw.text((74, 33), label, font=face, anchor="lm", fill=color)
+    draw.rounded_rectangle((0, 0, width - 1, 67), radius=16, fill="#101426", outline=color, width=2)
+    with Image.open(ASSETS / "awards" / f"{award.lower()}.png") as source:
+        icon = source.convert("RGBA").resize((48, 48), Image.Resampling.LANCZOS)
+    badge.alpha_composite(icon, (12, 10))
+    draw.text((70, 33), label, font=face, anchor="lm", fill=color)
     return badge.resize((width // 2, 34), Image.Resampling.LANCZOS)
+
+
+def _draw_stats(draw, x, top, player):
+    draw_networth(draw, x, top + 144, player.networth)
+    gpm = str(player.gpm) if player.gpm is not None else "—"
+    face = display_font(28)
+    draw.text((x + 176, top + 144), gpm, anchor="lm", font=face, fill=GPM_GOLD)
+    draw.text(
+        (x + 185 + face.getlength(gpm), top + 144), "GPM", anchor="lm", font=font(17, True), fill=GPM_LABEL
+    )
+    draw.line((x, top + 173, x + 416, top + 173), fill="#8597bc")
+
+    def stat(offset, width, title, value, color):
+        draw.text((x + offset, top + 195), title, anchor="lm", font=font(17, True), fill=STATS_MUTED)
+        size = 27
+        while size > 12 and display_font(size).getlength(value) > width:
+            size -= 1
+        draw.text((x + offset, top + 226), value, anchor="lm", font=display_font(size), fill=color)
+
+    stat(0, 164, "K/D/A", player.kda, STATS_WHITE)
+    damage = player.hero_damage
+    amount = f"{damage:,}".replace(",", " ") if type(damage) is int else "—"
+    stat(178, 127, "Урон", amount, "#ff9985")
+    healing = player.hero_healing
+    if type(healing) is int and healing > 0:
+        stat(318, 106, "Лечение", f"+{healing:,}".replace(",", " "), "#68e7bd")
+
+
+def _draw_inventory(image, draw, assets, slots, x, y):
+    # Match the order of ITEM_SLOTS without moving items across empty slots.
+    main, backpack, neutral = slots[:6], slots[6:9], slots[9] if len(slots) > 9 else None
+    for i, path in enumerate(main):
+        _tile(image, draw, assets, x + i % 3 * 70, y + i // 3 * 53, 65, 48, path)
+
+    center = (x + 241, y + 50)
+    source = assets.get(neutral)
+    circle = Image.new("RGB", (192, 192), "#26314c")
+    if source is not None:
+        circle = ImageOps.fit(source, circle.size, Image.Resampling.LANCZOS)
+    outline = "#dbbb78" if neutral else "#495979"
+    ImageDraw.Draw(circle).ellipse((0, 0, 191, 191), outline=outline, width=6)
+    mask = Image.new("L", circle.size)
+    ImageDraw.Draw(mask).ellipse((0, 0, 191, 191), fill=255)
+    circle.putalpha(mask)
+    icon = circle.resize((60, 60), Image.Resampling.LANCZOS)
+    image.paste(icon, (center[0] - 30, center[1] - 30), icon)
+    if neutral and source is None:
+        draw.text(center, "?", anchor="mm", font=font(19, True), fill=STATS_MUTED)
+
+    for i, path in enumerate(backpack):
+        _tile(image, draw, assets, x + 280, y + i * 35, 52, 31, path)
+
+
+def _tile(image, draw, assets, x, y, w, h, path, label=None):
+    source = assets.get(path)
+    if source is not None:
+        image.paste(ImageOps.fit(source, (w, h), Image.Resampling.LANCZOS), (x, y))
+    else:
+        draw.rectangle((x, y, x + w - 1, y + h - 1), fill="#222e49")
+        if label or path:
+            draw.text((x + w // 2, y + h // 2), label or "?", anchor="mm", font=font(18), fill=STATS_MUTED)
 
 
 ROLE_ORDER = ("Керри", "Мидер", "Офлейнер", "Саппорт", "Хард-саппорт")
@@ -208,15 +257,6 @@ def _draw_match(radiant_win, match_header, players, assets):
         draw.text((panel, 87), ":", anchor="mm", font=display_font(30), fill=STATS_MUTED)
         draw.text((panel + 18, 87), str(dire), anchor="lm", font=score_face, fill=colors[1])
 
-    def tile(x, y, w, h, path, label=""):
-        source = assets.get(path)
-        if source is not None:
-            image.paste(ImageOps.fit(source, (w, h), Image.Resampling.LANCZOS), (x, y))
-        else:
-            draw.rectangle((x, y, x + w - 1, y + h - 1), fill="#26314c")
-            if label:
-                draw.text((x + w // 2, y + h // 2), label, anchor="mm", font=font(18), fill="#9baac8")
-
     party_colors = ("#ffce80", "#c5a5ff", "#7ee1ff", "#ffaacc", "#d0e786")
     for team_index, team in enumerate(teams):
         x0 = team_index * panel
@@ -236,64 +276,44 @@ def _draw_match(radiant_win, match_header, players, assets):
                 outline=accent if player.tracked else None,
                 width=2,
             )
-            name_limit = 220 if player.display_name else 428
-            has_nickname = bool(player.display_name) or not player.tracked
-            name, face = fit(draw, player.name, 32, name_limit, bold=has_nickname)
-            draw.text(
-                (x0 + 42, top + 36), name, anchor="lm", font=face, fill=accent if has_nickname else "#f3f5ff"
-            )
+            name_limit = 160 if player.display_name else 290
+            name, face = fit(draw, player.name, 35, name_limit, bold=True)
+            draw.text((x0 + 42, top + 34), name, anchor="lm", font=face, fill=accent)
             if player.display_name:
                 name_width = draw.textlength(name, font=face)
-                display, display_face = fit(draw, player.display_name, 29, 428 - name_width - 15)
+                display, display_face = fit(draw, player.display_name, 25, 280 - name_width)
                 draw.text(
-                    (x0 + 57 + name_width, top + 36), display, anchor="lm", font=display_face, fill="#f3f5ff"
+                    (x0 + 52 + name_width, top + 34),
+                    display,
+                    anchor="lm",
+                    font=display_face,
+                    fill=STATS_WHITE,
                 )
-            damage = player.hero_damage
-            amount = f"{damage:,}".replace(",", " ") if type(damage) is int else "—"
-            draw.text(
-                (x0 + 396, top + 74), "Урон по героям", anchor="mm", font=font(17, True), fill=STATS_MUTED
-            )
-            draw.text((x0 + 396, top + 106), amount, anchor="mm", font=display_font(26), fill="#ff9985")
 
-            hero, face = fit(draw, player.hero, 25, 255)
-            hero_y = top + (84 if player.role else 101)
-            draw.text((x0 + 42, hero_y), hero, anchor="lm", font=face, fill="#a9b9de")
+            hero, face = fit(draw, player.hero, 25, 290)
+            hero_y = top + (73 if player.role else 88)
+            draw.text((x0 + 42, hero_y), hero, anchor="lm", font=face, fill=STATS_MUTED)
             if player.role:
-                role, role_face = fit(draw, player.role, 20, 255, bold=True)
-                draw.text((x0 + 42, top + 119), role, anchor="lm", font=role_face, fill=ROLE_BLUE)
-            draw_networth(draw, x0 + 42, top + 151, player.networth)
+                role, role_face = fit(draw, player.role, 21, 290, bold=True)
+                draw.text((x0 + 42, top + 105), role, anchor="lm", font=role_face, fill=ROLE_BLUE)
+            _draw_stats(draw, x0 + 42, top, player)
 
-            healing = player.hero_healing
-            if type(healing) is int and healing > 0:
-                draw.text(
-                    (x0 + 269, top + 153), "Лечение", anchor="mm", font=font(17, True), fill=STATS_MUTED
-                )
-                draw.text(
-                    (x0 + 269, top + 187),
-                    f"+{healing:,}".replace(",", " "),
-                    anchor="mm",
-                    font=display_font(24),
-                    fill="#68e7bd",
-                )
-
-            gpm = str(player.gpm) if player.gpm is not None else "—"
-            gpm_face = display_font(30)
-            draw.text((x0 + 42, top + 190), gpm, anchor="lm", font=gpm_face, fill=GPM_GOLD)
-            gpm_end = x0 + 42 + draw.textlength(gpm, font=gpm_face)
-            draw.text((gpm_end + 10, top + 190), "GPM", anchor="lm", font=font(17, True), fill=GPM_LABEL)
-
-            draw.text((x0 + 42, top + 231), "K/D/A", anchor="lm", font=font(17, True), fill=STATS_MUTED)
-            draw.text((x0 + 113, top + 231), player.kda, anchor="lm", font=font(24, True), fill=STATS_WHITE)
-            marker_bottom = top + 250
-            medal_center = x0 + 420
+            medal_center = x0 + 403
             medal = rank_medal(player.season_rank)
             if medal is not None:
-                image.paste(medal, (medal_center - medal.width // 2, marker_bottom - medal.height), medal)
+                image.paste(medal, (medal_center - medal.width // 2, top + 74 - medal.height // 2), medal)
             else:
-                draw_rank_badge(draw, medal_center - 17, marker_bottom - 36, player.season_rank)
+                draw_rank_badge(draw, medal_center - 17, top + 56, player.season_rank)
+
+            _tile(image, draw, assets, x0 + 488, top + 15, 332, 122, player.portrait, "Нет портрета")
+            _draw_inventory(image, draw, assets, player.slots, x0 + 488, top + 145)
+            if player.award in AWARDS:
+                badge = _award_badge(player.award)
+                image.paste(badge, (x0 + 495, top + 96), badge)
             if player.party_number is not None:
                 party_color = party_colors[(player.party_number - 1) % len(party_colors)]
-                badge_right = x0 + 820
+                badge_right = x0 + 813
+                marker_bottom = top + 60
                 draw.ellipse(
                     (badge_right - 42, marker_bottom - 42, badge_right, marker_bottom),
                     fill="#101426",
@@ -307,19 +327,6 @@ def _draw_match(radiant_win, match_header, players, assets):
                     font=font(22, True),
                     fill=party_color,
                 )
-            tile(x0 + 488, top + 15, 332, 122, player.portrait, "Нет портрета")
-            if player.award in AWARDS:
-                badge = _award_badge(player.award)
-                image.paste(badge, (x0 + 495, top + 96), badge)
-            for slot, path in enumerate(player.slots):
-                if slot < 6:
-                    x, y = 488 + (slot % 3) * 70, top + 145 + (slot // 3) * 53
-                elif slot < 9:
-                    x, y = 698 + ((slot - 6) % 2) * 41, top + 145 + ((slot - 6) // 2) * 30
-                else:
-                    x, y = 780, top + 164
-                large = slot < 6
-                tile(x0 + x, y, 65 if large else 38, 48 if large else 27, path, "?" if path else "")
 
     output = io.BytesIO()
     image.save(output, "PNG", optimize=True)
