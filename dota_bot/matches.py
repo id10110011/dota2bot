@@ -164,7 +164,7 @@ def kill_score(roster) -> tuple[int, int] | None:
     return sum(radiant), sum(dire)
 
 
-def notifications(match, tracked, catalogs, *, full_party=False):
+def notifications(match, tracked, catalogs, *, full_party=False, allow_untracked=False):
     players = match.get("players")
     if (
         not isinstance(players, list)
@@ -210,7 +210,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
         roster.append(player)
         if account in tracked:
             watched.append(player)
-    if not watched:
+    if not roster or (not watched and not allow_untracked):
         return
 
     roster.sort(key=lambda player: player["player_slot"])
@@ -233,7 +233,7 @@ def notifications(match, tracked, catalogs, *, full_party=False):
         result = f"🏆 Победа {winner}"
     lines = [result, header.summary()]
     caption_lines = [result]
-    budget = 390 // len(watched)
+    budget = 390 // max(1, len(watched))
     for player in watched:
         name = tracked[player["account_id"]]
         nickname = player_nickname(name, player)

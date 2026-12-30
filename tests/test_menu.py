@@ -491,3 +491,73 @@ def test_match_uses_displayed_order_and_only_replies_in_original_topic(tmp_path,
             assert "/info" in messages[-1]
 
     asyncio.run(scenario())
+
+
+def test_match_by_name_steam_id_or_match_id_without_info(tmp_path):
+    from dota_bot.models import Catalogs
+
+    histories, matches, captions, errors = [], [], [], []
+
+    class Dota:
+        client = None
+
+        async def recent_matches(self, account):
+            histories.append(account)
+            return [{"id": account * 100 + i} for i in range(20, 0, -1)]
+
+        async def match(self, mid):
+            matches.append(mid)
+            return {
+                "match_id": mid,
+                "radiant_win": False,
+                "players": [{"account_id": mid // 100, "player_slot": 128, "hero_id": 1}],
+            }
+
+    class Chat:
+        async def request(self, method, **kwargs):
+            if method == "sendMessage":
+                errors.append(kwargs["json"]["text"])
+                return
+            assert method == "sendPhoto"
+            assert kwargs["data"]["chat_id"] == -100
+            captions.append(kwargs["data"]["caption"])
+            with Image.open(io.BytesIO(kwargs["files"]["photo"][1])) as photo:
+                photo.verify()
+
+    async def scenario():
+        with closing(open_database(tmp_path / "direct.sqlite3")) as db:
+            chat = Chat()
+            monitor = make_monitor(db, Dota(), chat, {7: "Новый Игрок"})
+            monitor.catalogs = Catalogs({}, {}, {})
+            menu = AdminMenu(chat, monitor, None)
+            for args in (
+                "новый   игрок 5",
+                "8 1",
+                "76561197960265736 20",
+                "9180705618",
+                "Новый Игрок 21",
+                "8 0",
+                "Другой 1",
+                "18446744073709551615",
+                "1",
+            ):
+                await menu.handle(
+                    {
+                        "message": {
+                            "chat": {"id": -100, "type": "group"},
+                            "from": {"id": 12},
+                            "text": "/match " + args,
+                        }
+                    }
+                )
+            assert histories == [7, 8, 8]
+            assert matches == [716, 820, 801, 9180705618]
+            assert "№5 · Новый Игрок" in captions[0]
+            assert "№1 · Steam ID 8" in captions[1]
+            assert "№20 · Steam ID 8" in captions[2]
+            assert "Победа сил Тьмы" in captions[3]
+            assert len(errors) == 5
+            assert not db.execute("SELECT * FROM outbox").fetchall()
+            assert monitor.players == {7: "Новый Игрок"}
+
+    asyncio.run(scenario())

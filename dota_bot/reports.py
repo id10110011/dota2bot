@@ -103,7 +103,7 @@ class Reports:
         ]
         await reply.lines(lines, parse_mode="HTML", link_preview_options={"is_disabled": True})
 
-    async def info(self, name, reply, scope):
+    async def resolve_player(self, name, reply):
         query = " ".join(name.split())
         if not query:
             await reply.text("Укажите имя игрока или его Steam ID. Например, /info Данек.")
@@ -133,6 +133,13 @@ class Reports:
                 await reply.text("Отслеживается несколько игроков с таким именем. Укажите Steam ID.")
                 return
             account, label = players[0]
+        return account, label
+
+    async def info(self, name, reply, scope):
+        player = await self.resolve_player(name, reply)
+        if player is None:
+            return
+        account, label = player
         try:
             matches = await self.monitor.dota.recent_matches(account)
             if matches:
@@ -155,20 +162,45 @@ class Reports:
         self.histories.pop(scope, None)
         await reply.text("В истории STRATZ пока нет неивентовых матчей этого игрока.")
 
-    async def match(self, number, reply, scope):
-        if not re.fullmatch(r"(?:[1-9]|1[0-9]|20)", number):
-            await reply.text("Укажите номер от 1 до 20. Например, /match 1 — самая свежая игра.")
+    async def match(self, arguments, reply, scope):
+        parts = arguments.rsplit(maxsplit=1)
+        if len(parts) == 1 and re.fullmatch(r"[1-9][0-9]{2,18}", arguments) and int(arguments) < 2**63:
+            await self.show_match(int(arguments), reply)
             return
-        history = self.histories.get(scope)
-        if history is None:
-            await reply.text("Сначала запросите список в этом чате или теме. Например, /info Данек.")
-            return
-        if int(number) > len(history.ids):
+        if not parts or not re.fullmatch(r"(?:[1-9]|1[0-9]|20)", parts[-1]):
             await reply.text(
-                f"В списке {history.label} всего {len(history.ids)} игр. Выберите строку из списка."
+                "Укажите номер от 1 до 20 после имени или Steam ID.\n"
+                "/match Данек 5\n/match 412196175 1\n"
+                "Из списка /info — /match 1. По ID матча — /match 9180705618."
             )
             return
-        match_id = history.ids[int(number) - 1]
+        number = int(parts[-1])
+        if len(parts) == 2:
+            player = await self.resolve_player(parts[0], reply)
+            if player is None:
+                return
+            account, label = player
+            try:
+                matches = await self.monitor.dota.recent_matches(account)
+            except ApiError as exc:
+                LOG.warning("История игрока %s: %s", account, exc)
+                await reply.text("Не удалось загрузить историю STRATZ. Попробуйте позже.")
+                return
+            ids = [match["id"] for match in matches]
+        else:
+            history = self.histories.get(scope)
+            if history is None:
+                await reply.text("Сначала отправьте /info Данек или укажите игрока сразу — /match Данек 1.")
+                return
+            account, label, ids = history.account, history.label, history.ids
+        if number > len(ids):
+            await reply.text(
+                f"У игрока {label} доступно матчей: {len(ids)}. Выберите строку из списка /info."
+            )
+            return
+        await self.show_match(ids[number - 1], reply, player=(account, label), number=number)
+
+    async def show_match(self, match_id, reply, *, player=None, number=None):
         dota = self.monitor.dota
         try:
             match = await dota.match(match_id)
@@ -177,15 +209,20 @@ class Reports:
                 return
             if self.monitor.catalogs is None:
                 self.monitor.catalogs = await dota.catalogs()
-            result = next(notifications(match, {history.account: history.label}, self.monitor.catalogs), None)
+            tracked = {player[0]: player[1]} if player else self.monitor.players
+            result = next(
+                notifications(match, tracked, self.monitor.catalogs, allow_untracked=player is None), None
+            )
             if result is None:
                 await reply.text("STRATZ не вернул игрока в составе этого матча.")
                 return
             _, body, won, header, players, _ = result
             photo = await render_card(dota.client, won, header, players)
-            caption = (
-                f"№{number} · {history.label} · {body.splitlines()[0]}\nМатч {match_id} · {header.start}"
-            )
+            if player:
+                title = f"№{number} · {player[1]} · {body.splitlines()[0]}"
+            else:
+                title = "🏆 Победа сил Света" if won else "🏆 Победа сил Тьмы"
+            caption = f"{title}\nМатч {match_id} · {header.start}"
             await reply.photo("match.png", photo, caption=caption)
         except ApiError as exc:
             LOG.warning("Просмотр матча %s: %s", match_id, exc)
