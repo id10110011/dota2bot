@@ -552,3 +552,68 @@ def test_match_by_name_steam_id_or_match_id_without_info(tmp_path):
             assert monitor.players == {7: "Новый Игрок"}
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "args,party,expected",
+    [
+        ("Данек 1", 0, {"Данек", "Ванек"}),
+        ("7 1", 0, {"Данек", "Ванек"}),
+        ("7 1", None, {"Данек"}),
+        ("9180705618", 0, {"Данек", "Ванек", "Союзник", "Соперник"}),
+    ],
+)
+def test_match_highlights_tracked_party(tmp_path, monkeypatch, args, party, expected):
+    from dota_bot.models import Catalogs
+    from dota_bot.telegram import Reply
+
+    from .helpers import player
+
+    tracked = {7: "Данек", 8: "Ванек", 9: "Союзник", 10: "Соперник"}
+
+    class Dota:
+        client = None
+
+        async def recent_matches(self, account):
+            assert account == 7
+            return [{"id": 9180705618}]
+
+        async def match(self, mid):
+            return {
+                "match_id": mid,
+                "radiant_win": False,
+                "players": [
+                    player(7, 128, party),
+                    dict(player(8, 129, party), personaname="<B&>"),
+                    player(9, 130, 1),
+                    player(10, 0, party),
+                    player(11, 131, party),
+                ],
+            }
+
+    async def render(client, won, header, cards):
+        assert len(cards) == 5
+        assert {c.display_name or c.name for c in cards if c.tracked} == expected
+        return b"png"
+
+    photos = []
+
+    class Chat:
+        async def request(self, method, **kwargs):
+            assert method == "sendPhoto"
+            photos.append(kwargs["data"])
+
+    monkeypatch.setattr(reports, "render_card", render)
+    with closing(open_database(tmp_path / "party.sqlite3")) as db:
+        chat = Chat()
+        monitor = make_monitor(db, Dota(), chat, tracked.copy())
+        monitor.catalogs = Catalogs({}, {}, {})
+        asyncio.run(reports.Reports(monitor, None).match(args, Reply(chat, -100)))
+        assert monitor.players == tracked
+        (photo,) = photos
+        caption = photo["caption"]
+        assert {name for name in tracked.values() if name in caption} == expected
+        if len(expected) > 1:
+            assert photo["parse_mode"] == "HTML"
+            assert "🎮 &lt;B&amp;&gt;  <b>Ванек</b>" in caption
+            assert caption.count("🎮") == len(expected)

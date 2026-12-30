@@ -164,7 +164,7 @@ def kill_score(roster) -> tuple[int, int] | None:
     return sum(radiant), sum(dire)
 
 
-def notifications(match, tracked, catalogs, *, full_party=False, allow_untracked=False):
+def notifications(match, tracked, catalogs, *, full_party=False, allow_untracked=False, focus_account=None):
     players = match.get("players")
     if (
         not isinstance(players, list)
@@ -172,6 +172,18 @@ def notifications(match, tracked, catalogs, *, full_party=False, allow_untracked
         or type(match.get("radiant_win")) is not bool
     ):
         raise ApiError("STRATZ: детали матча ещё неполные")
+
+    if focus_account is not None:
+        focus = next((p for p in players if p.get("account_id") == focus_account), None)
+        if focus is None:
+            return
+        party = party_key(focus)
+        tracked = {
+            p["account_id"]: tracked[p["account_id"]]
+            for p in players
+            if p.get("account_id") in tracked
+            and (p is focus or (party is not None and party_key(p) == party))
+        }
 
     full_team = None
     if full_party:

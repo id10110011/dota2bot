@@ -75,10 +75,14 @@ class Reply:
     async def text(self, text: str, **options):
         await self.telegram.request("sendMessage", json={**self.options, "text": text, **options})
 
-    async def photo(self, filename: str, data: bytes, *, caption: str = "") -> None:
+    async def photo(
+        self, filename: str, data: bytes, *, caption: str = "", parse_mode: str | None = None
+    ) -> None:
         options = dict(self.options)
         if caption:
             options["caption"] = caption
+            if parse_mode:
+                options["parse_mode"] = parse_mode
         await self.telegram.request("sendPhoto", data=options, files={"photo": (filename, data, "image/png")})
 
     async def lines(self, lines, **options):

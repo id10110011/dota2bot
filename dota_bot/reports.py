@@ -167,21 +167,36 @@ class Reports:
                 return
             if self.monitor.catalogs is None:
                 self.monitor.catalogs = await dota.catalogs()
-            tracked = {player[0]: player[1]} if player else self.monitor.players
+            tracked = self.monitor.players.copy()
+            if player:
+                tracked[player[0]] = player[1]
             result = next(
-                notifications(match, tracked, self.monitor.catalogs, allow_untracked=player is None), None
+                notifications(
+                    match,
+                    tracked,
+                    self.monitor.catalogs,
+                    allow_untracked=player is None,
+                    focus_account=player[0] if player else None,
+                ),
+                None,
             )
             if result is None:
                 await reply.text("STRATZ не вернул игрока в составе этого матча.")
                 return
-            _, body, won, header, players, _ = result
+            _, body, won, header, players, notification = result
             photo = await render_card(dota.client, won, header, players)
-            if player:
-                title = f"№{number} · {player[1]} · {body.splitlines()[0]}"
+            count = sum(card.tracked for card in players)
+            if count > 1 or (not player and count):
+                reference = f"№{number} · " if player else ""
+                caption = f"{notification}\n{reference}Матч {match_id}"
+                await reply.photo("match.png", photo, caption=caption, parse_mode="HTML")
             else:
-                title = "🏆 Победа сил Света" if won else "🏆 Победа сил Тьмы"
-            caption = f"{title}\nМатч {match_id} · {header.start}"
-            await reply.photo("match.png", photo, caption=caption)
+                if player:
+                    title = f"№{number} · {player[1]} · {body.splitlines()[0]}"
+                else:
+                    title = "🏆 Победа сил Света" if won else "🏆 Победа сил Тьмы"
+                caption = f"{title}\nМатч {match_id} · {header.start}"
+                await reply.photo("match.png", photo, caption=caption)
         except ApiError as exc:
             LOG.warning("Просмотр матча %s: %s", match_id, exc)
             await reply.text(f"Не удалось показать матч {match_id}. Попробуйте позже.")
