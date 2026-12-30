@@ -2,11 +2,12 @@
 
 import asyncio
 import io
+import math
 import os
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from .artwork import load_artwork
 
@@ -117,19 +118,43 @@ AWARDS = {
 }
 
 
+AWARD_ICON_SIZE = 60
+
+
 @lru_cache(maxsize=3)
 def _award_badge(award):
     label, color = AWARDS[award]
     face = font(32, True)
-    width = 90 + round(face.getlength(label))
-    badge = Image.new("RGBA", (width, 68))
+    icon_size = AWARD_ICON_SIZE * 2
+    height = icon_size + 12
+    center = height // 2
+    width = height + 32 + round(face.getlength(label))
+    badge = Image.new("RGBA", (width, height))
     draw = ImageDraw.Draw(badge)
-    draw.rounded_rectangle((0, 0, width - 1, 67), radius=16, fill="#101426", outline=color, width=2)
+    draw.rounded_rectangle(
+        (center, height - 68, width - 1, height - 1), radius=16, fill="#101426", outline=color, width=2
+    )
+    draw.ellipse((0, 0, height - 1, height - 1), fill="#101426", outline=color, width=2)
     with Image.open(ASSETS / "awards" / f"{award.lower()}.png") as source:
-        icon = source.convert("RGBA").resize((48, 48), Image.Resampling.LANCZOS)
-    badge.alpha_composite(icon, (12, 10))
-    draw.text((70, 33), label, font=face, anchor="lm", fill=color)
-    return badge.resize((width // 2, 34), Image.Resampling.LANCZOS)
+        icon = source.convert("RGBA")
+    # Fit the visible artwork by radius so even diagonal tips clear the ring.
+    alpha = icon.getchannel("A")
+    radius = max(
+        math.hypot(x + 0.5 - icon.width / 2, y + 0.5 - icon.height / 2)
+        for y in range(icon.height)
+        for x in range(icon.width)
+        if alpha.getpixel((x, y))
+    )
+    scale = (center - 9) / radius
+    icon = icon.resize((round(icon.width * scale), round(icon.height * scale)), Image.Resampling.LANCZOS)
+    layer = Image.new("RGBA", (height, height))
+    layer.paste(icon, (center - icon.width // 2, center - icon.height // 2))
+    mask = Image.new("L", layer.size)
+    ImageDraw.Draw(mask).ellipse((8, 8, height - 9, height - 9), fill=255)
+    layer.putalpha(ImageChops.multiply(layer.getchannel("A"), mask))
+    badge.alpha_composite(layer)
+    draw.text((height + 10, height - 35), label, font=face, anchor="lm", fill=color)
+    return badge.resize((width // 2, height // 2), Image.Resampling.LANCZOS)
 
 
 def _draw_stats(draw, x, top, player):
@@ -309,7 +334,7 @@ def _draw_match(radiant_win, match_header, players, assets):
             _draw_inventory(image, draw, assets, player.slots, x0 + 488, top + 145)
             if player.award in AWARDS:
                 badge = _award_badge(player.award)
-                image.paste(badge, (x0 + 495, top + 96), badge)
+                image.paste(badge, (x0 + 495, top + 130 - badge.height), badge)
             if player.party_number is not None:
                 party_color = party_colors[(player.party_number - 1) % len(party_colors)]
                 badge_right = x0 + 813
