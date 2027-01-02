@@ -6,6 +6,7 @@ import re
 from datetime import datetime
 from html import escape
 
+from .artwork import ArtworkError
 from .cards import render_card, render_history, render_report
 from .errors import ApiError
 from .matches import MATCH_TIMEZONE, history_row, is_event, notifications
@@ -13,6 +14,7 @@ from .steam import STEAM_ID_BASE
 from .telegram import Reply
 
 LOG = logging.getLogger(__name__)
+ARTWORK_UNAVAILABLE = "Не удалось загрузить все изображения Valve. Повторите команду позже."
 REPORT_COMMANDS = {"/rank", "/today", "/stratz", "/info", "/match", "/status"}
 
 
@@ -126,6 +128,9 @@ class Reports:
                 return
         except ApiError as exc:
             LOG.warning("История игрока %s: %s", account, exc)
+            if isinstance(exc, ArtworkError):
+                await reply.text(ARTWORK_UNAVAILABLE)
+                return
             await reply.text("Не удалось загрузить или отправить историю матчей. Попробуйте позже.")
             return
         await reply.text("В истории STRATZ пока нет неивентовых матчей этого игрока.")
@@ -199,6 +204,9 @@ class Reports:
                 await reply.photo("match.png", photo, caption=caption)
         except ApiError as exc:
             LOG.warning("Просмотр матча %s: %s", match_id, exc)
+            if isinstance(exc, ArtworkError):
+                await reply.text(ARTWORK_UNAVAILABLE)
+                return
             await reply.text(f"Не удалось показать матч {match_id}. Попробуйте позже.")
 
     async def status(self, reply):
